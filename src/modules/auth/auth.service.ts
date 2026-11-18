@@ -268,7 +268,14 @@ export class AuthService {
       throw new UnauthorizedException(AuthMessages.ACCOUNT_DISABLED);
     }
 
-    if (user.tenant && (user.tenant as any).status === 'SUSPENDED') {
+    const isSuperAdmin = Boolean(
+      user.isSuperAdmin ||
+        user.roles?.some((ur: any) =>
+          ['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN'].includes(ur.role?.code?.toUpperCase()),
+        ),
+    );
+
+    if (!isSuperAdmin && user.tenant && (user.tenant as any).status === 'SUSPENDED') {
       const tenantName = (user.tenant as any).name || 'votre organisation';
       throw new UnauthorizedException(
         `L'accès pour l'entreprise « ${tenantName} » est temporairement suspendu. Veuillez contacter l'administrateur ou le support Nexera.`,
@@ -323,7 +330,14 @@ export class AuthService {
       throw new UnauthorizedException(AuthMessages.SESSION_EXPIRED);
     }
 
-    if (user.tenant && (user.tenant as any).status === 'SUSPENDED') {
+    const isSuperAdmin = Boolean(
+      user.isSuperAdmin ||
+        user.roles?.some((ur: any) =>
+          ['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN'].includes(ur.role?.code?.toUpperCase()),
+        ),
+    );
+
+    if (!isSuperAdmin && user.tenant && (user.tenant as any).status === 'SUSPENDED') {
       throw new UnauthorizedException(
         `L'accès pour votre entreprise a été suspendu. Veuillez vous reconnecter ou contacter le support.`,
       );

@@ -47,11 +47,23 @@ export class ProfileService {
     }
 
     const [settings, cabinetEntite, cabinetCollaborateur] = await Promise.all([
-      this.settingsService.getTenantSettings(user.tenantId),
-      user.tenant.type === 'cabinet'
+      user.tenantId
+        ? this.settingsService.getTenantSettings(user.tenantId).catch(() => ({
+            legalName: null,
+            tradeName: null,
+            primaryCurrency: 'XOF',
+            companyEmail: null,
+          }))
+        : Promise.resolve({
+            legalName: null,
+            tradeName: null,
+            primaryCurrency: 'XOF',
+            companyEmail: null,
+          }),
+      user.tenant?.type === 'cabinet' && user.tenantId
         ? this.prisma.cabinetEntite.findUnique({ where: { tenantId: user.tenantId } })
         : null,
-      user.tenant.type === 'cabinet'
+      user.tenant?.type === 'cabinet'
         ? this.prisma.cabinetCollaborateur.findFirst({
             where: {
               OR: [{ userId: user.id }, { email: user.email }],
@@ -163,7 +175,7 @@ export class ProfileService {
       isSuperAdmin: boolean;
       createdAt: Date;
       updatedAt: Date;
-      tenant: { id: string; name: string; type: string };
+      tenant: { id: string; name: string; type: string } | null;
       roles: Array<{
         role: {
           code: string;
@@ -230,16 +242,27 @@ export class ProfileService {
         }
       : null;
 
-    const tenant = {
-      id: user.tenant.id,
-      name: cabinetEntite?.raisonSociale || tenantSettings.legalName || user.tenant.name,
-      type: user.tenant.type,
-      legalName: cabinetEntite?.raisonSociale || tenantSettings.legalName,
-      tradeName: tenantSettings.tradeName,
-      primaryCurrency: tenantSettings.primaryCurrency,
-      companyEmail: cabinetEntite?.emailContact || tenantSettings.companyEmail,
-      cabinet,
-    };
+    const tenant = user.tenant
+      ? {
+          id: user.tenant.id,
+          name: cabinetEntite?.raisonSociale || tenantSettings.legalName || user.tenant.name,
+          type: user.tenant.type,
+          legalName: cabinetEntite?.raisonSociale || tenantSettings.legalName,
+          tradeName: tenantSettings.tradeName,
+          primaryCurrency: tenantSettings.primaryCurrency,
+          companyEmail: cabinetEntite?.emailContact || tenantSettings.companyEmail,
+          cabinet,
+        }
+      : {
+          id: 'platform',
+          name: 'Plateforme SaaS Nexera (Super Admin Global)',
+          type: 'platform',
+          legalName: 'Nexera Platform',
+          tradeName: 'Nexera Super Admin',
+          primaryCurrency: 'XOF',
+          companyEmail: 'admin@nexera.erp',
+          cabinet: null,
+        };
 
     return {
       id: user.id,
