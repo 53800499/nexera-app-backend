@@ -17,7 +17,10 @@ import { Permissions } from '../../../common/decorators/permissions.decorator';
 import { EcrituresService } from './ecritures.service';
 import { ValidationService } from '../validation/validation.service';
 import {
+  ContrepasserEcritureDto,
   CreateEcritureDto,
+  CreateModeleSaisieDto,
+  UtiliserModeleSaisieDto,
   ValidationDecisionDto,
   ValidationLotDto,
 } from '../dto/compta.dto';
@@ -64,6 +67,46 @@ export class EcrituresController {
     });
   }
 
+  // ---------------- MODÈLES DE SAISIE (UC-05, AVANT :id) ----------------
+
+  @Get('modeles')
+  @Permissions('compta.read')
+  @ApiOperation({ summary: 'Lister les modèles de saisie réutilisables (UC-05)' })
+  async listModelesSaisie(@Request() req: any) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    return this.ecrituresService.listModelesSaisie(tenantId);
+  }
+
+  @Post('modeles')
+  @Permissions('compta.write')
+  @ApiOperation({ summary: 'Créer un modèle de saisie (UC-05)' })
+  async createModeleSaisie(@Request() req: any, @Body() dto: CreateModeleSaisieDto) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    const userId = req.user?.id || req.user?.userId || req.user?.sub;
+    return this.ecrituresService.createModeleSaisie(tenantId, dto, userId);
+  }
+
+  @Delete('modeles/:id')
+  @Permissions('compta.write')
+  @ApiOperation({ summary: 'Supprimer un modèle de saisie' })
+  async deleteModeleSaisie(@Request() req: any, @Param('id') id: string) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    return this.ecrituresService.deleteModeleSaisie(tenantId, id);
+  }
+
+  @Post('modeles/:id/generer')
+  @Permissions('compta.write')
+  @ApiOperation({ summary: 'Générer une écriture brouillon à partir d’un modèle de saisie (EF-017)' })
+  async genererDepuisModele(
+    @Request() req: any,
+    @Param('id') id: string,
+    @Body() dto: UtiliserModeleSaisieDto,
+  ) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    const userId = req.user?.id || req.user?.userId || req.user?.sub;
+    return this.ecrituresService.genererDepuisModele(tenantId, id, dto, userId);
+  }
+
   @Get(':id')
   @Permissions('compta.read')
   @ApiOperation({ summary: 'Consulter le détail d’une écriture avec ses lignes' })
@@ -99,7 +142,8 @@ export class EcrituresController {
   @ApiOperation({ summary: 'Supprimer une écriture brouillon' })
   async deleteEcriture(@Request() req: any, @Param('id') id: string) {
     const tenantId = req.user?.tenantId || req.tenantId;
-    return this.ecrituresService.deleteEcriture(tenantId, id);
+    const userId = req.user?.id || req.user?.userId || req.user?.sub;
+    return this.ecrituresService.deleteEcriture(tenantId, id, userId);
   }
 
   @Post(':id/soumettre')
@@ -120,11 +164,24 @@ export class EcrituresController {
     return this.ecrituresService.soumettreValidation(tenantId, id, userId);
   }
 
-  // ---------------- VALIDATION (SÉPARATION DES TÂCHES EF-008) ----------------
+  @Post(':id/contrepasser')
+  @Permissions('compta.write')
+  @ApiOperation({ summary: 'Contre-passer (extourner) une écriture validée (EF-015)' })
+  async contrepasserEcriture(
+    @Request() req: any,
+    @Param('id') id: string,
+    @Body() dto: ContrepasserEcritureDto,
+  ) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    const userId = req.user?.id || req.user?.userId || req.user?.sub;
+    return this.ecrituresService.contrepasserEcriture(tenantId, id, dto, userId);
+  }
+
+  // ---------------- VALIDATION (SÉPARATION DES TÂCHES EF-028) ----------------
 
   @Put(':id/valider')
   @Permissions('compta.ecritures.validate')
-  @ApiOperation({ summary: 'Valider ou rejeter une écriture (EF-008 séparation des tâches)' })
+  @ApiOperation({ summary: 'Valider ou rejeter une écriture (EF-028 séparation des tâches)' })
   async validerEcriture(
     @Request() req: any,
     @Param('id') id: string,
@@ -132,21 +189,11 @@ export class EcrituresController {
   ) {
     const tenantId = req.user?.tenantId || req.tenantId;
     const userId = req.user?.id || req.user?.userId || req.user?.sub;
-    const userRoles = Array.isArray(req.user?.roles)
-      ? req.user.roles
-      : req.user?.role
-        ? [req.user.role]
-        : [];
-    const isSuperviseurOrAdmin = userRoles.some((r: string) =>
-      ['ADMIN', 'CEO', 'SUPER_ADMIN', 'admin', 'dirigeant', 'CABINET_ADMIN'].includes(r),
-    );
     return this.validationService.deciderEcriture(
       tenantId,
       id,
       dto,
       userId,
-      undefined,
-      isSuperviseurOrAdmin,
     );
   }
 

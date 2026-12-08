@@ -24,7 +24,12 @@ export class TenantRlsInterceptor implements NestInterceptor {
     }
 
     return from(
-      this.prisma.$executeRaw`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`,
+      this.prisma
+        .$executeRaw`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
+        .catch(() =>
+          this.prisma
+            .$executeRaw`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`,
+        ),
     ).pipe(switchMap(() => next.handle()));
   }
 }

@@ -41,6 +41,19 @@ export class LettrageRapprochementController {
     );
   }
 
+  @Get('lettrage/lettrees')
+  @Permissions('compta.lettrage.execute')
+  async getLignesLettrees(
+    @Request() req: any,
+    @Query('compteAuxiliaireId') compteAuxiliaireId: string,
+  ) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    return this.lettrageRapprochementService.getLignesLettrees(
+      tenantId,
+      compteAuxiliaireId,
+    );
+  }
+
   @Post('lettrage/manuel')
   @Permissions('compta.lettrage.execute')
   async lettrerManuel(

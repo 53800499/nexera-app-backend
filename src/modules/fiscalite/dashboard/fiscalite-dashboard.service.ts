@@ -6,13 +6,15 @@ export class FiscaliteDashboardService {
   constructor(private readonly prisma: PrismaService) {}
 
   async getDashboardKpis(tenantId: string) {
-    const contribuable = await (this.prisma as any).taxContribuable.findFirst({
-      where: { tenantId, isDeleted: false },
-      include: {
-        pays: true,
-        regimeImposition: true,
-      },
-    });
+    const contribuable = tenantId
+      ? await (this.prisma as any).taxContribuable.findFirst({
+          where: { tenantId, isDeleted: false },
+          include: {
+            pays: true,
+            regimeImposition: true,
+          },
+        })
+      : null;
 
     if (!contribuable) {
       return {

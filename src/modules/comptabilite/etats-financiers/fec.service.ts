@@ -6,10 +6,14 @@ import {
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
+import { AuditService } from './audit.service';
 
 @Injectable()
 export class FecService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
 
   /**
    * UC-18 : Générer le Fichier des Écritures Comptables (FEC)
@@ -176,6 +180,12 @@ export class FecService {
         generePar: userId,
       },
     });
+
+    await this.auditService.tracer(tenantId, 'FEC', 'GENERATION_FEC', userId || 'SYSTEM', {
+      entiteType: 'ComptaFecExport',
+      entiteId: exportRecord.id,
+      detailsJson: { nomFichier, nombreLignes: lignes.length, motifGeneration: options.motifGeneration || 'A_LA_DEMANDE' },
+    }).catch(() => {});
 
     return {
       exportId: exportRecord.id,

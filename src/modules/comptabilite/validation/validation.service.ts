@@ -5,15 +5,20 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
+import { AuditService } from '../etats-financiers/audit.service';
 import { ValidationDecisionDto, ValidationLotDto } from '../dto/compta.dto';
 
 @Injectable()
 export class ValidationService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
 
   /**
    * UC-07 : Valider ou rejeter une écriture
-   * Règle EF-008 : Le valideur doit être DISTINCT du saisisseur.
+   * Règle EF-028 / §2.4 : Le valideur doit être STRICTEMENT DISTINCT du saisisseur, quel que soit son rôle.
+   * Règle EF-033 : Aucune validation si la période est clôturée (hors réouverture EN_CLOTURE).
    */
   async deciderEcriture(
     tenantId: string,
@@ -21,7 +26,7 @@ export class ValidationService {
     dto: ValidationDecisionDto,
     userId: string,
     lotValidationId?: string,
-    isSuperviseurOrAdmin?: boolean,
+    _isSuperviseurOrAdmin?: boolean,
   ) {
     const ecriture = await (this.prisma as any).comptaEcriture.findFirst({
       where: { id: ecritureId, tenantId },
@@ -41,46 +46,67 @@ export class ValidationService {
       throw new BadRequestException('Cette écriture est déjà validée.');
     }
 
-    // Séparation des tâches EF-008
-    if (ecriture.saisiPar === userId) {
-      let allowed = Boolean(isSuperviseurOrAdmin);
-      if (!allowed) {
-        const userWithRoles = await (this.prisma as any).user.findUnique({
-          where: { id: userId },
-          include: { roles: { include: { role: true } } },
-        });
-        const roles = userWithRoles?.roles?.map((ur: any) => ur.role?.code?.toUpperCase()) || [];
-        if (roles.some((r: string) => ['ADMIN', 'CEO', 'SUPER_ADMIN', 'DIRIGEANT', 'CABINET_ADMIN'].includes(r))) {
-          allowed = true;
-        }
-      }
+    if (ecriture.statut === 'ANNULEE') {
+      throw new BadRequestException('Une écriture annulée ne peut pas être validée.');
+    }
 
-      if (!allowed) {
-        throw new ForbiddenException(
-          'Règle de séparation des tâches EF-008 : Un utilisateur non-administrateur ne peut pas valider sa propre saisie comptable.',
-        );
-      }
+    // EF-033 : Blocage si période clôturée (sauf exercice temporairement en réouverture EN_CLOTURE)
+    if (ecriture.periode?.statut === 'CLOTUREE' && ecriture.exercice?.statut !== 'EN_CLOTURE') {
+      throw new ForbiddenException(
+        `Règle EF-033 : Impossible de valider/rejeter une écriture sur la période clôturée ${ecriture.periode.anneeMois}.`,
+      );
+    }
+
+    // Séparation stricte des tâches EF-028 / §2.4 (quel que soit le rôle)
+    if (dto.decision === 'VALIDEE' && userId && ecriture.saisiPar === userId) {
+      throw new ForbiddenException(
+        'Règle de séparation des tâches EF-028 : Le valideur d’une écriture doit être distinct de son saisisseur, quel que soit son rôle.',
+      );
     }
 
     if (dto.decision === 'REJETEE') {
-      if (!dto.motifRejet) {
-        throw new BadRequestException('Le motif de rejet est obligatoire.');
+      if (!dto.motifRejet || !dto.motifRejet.trim()) {
+        throw new BadRequestException('Règle EF-029 : Le motif de rejet est obligatoire.');
       }
 
       await (this.prisma as any).comptaValidationHistorique.create({
         data: {
           ecritureId,
           decision: 'REJETEE',
-          motifRejet: dto.motifRejet,
+          motifRejet: dto.motifRejet.trim(),
           decidePar: userId,
           lotValidationId,
         },
       });
 
-      return (this.prisma as any).comptaEcriture.update({
+      const rejected = await (this.prisma as any).comptaEcriture.update({
         where: { id: ecritureId },
         data: { statut: 'REJETEE', modifiePar: userId },
       });
+
+      await this.auditService.tracer(tenantId, 'VALIDATION', 'REJET_ECRITURE', userId || 'SYSTEM', {
+        entiteType: 'ComptaEcriture',
+        entiteId: ecritureId,
+        detailsJson: { motifRejet: dto.motifRejet.trim(), lotValidationId },
+      }).catch(() => {});
+
+      return rejected;
+    }
+
+    // Contrôles d'équilibre EF-011 / EF-012 avant validation définitive
+    const lignes = ecriture.lignes || [];
+    if (lignes.length < 2) {
+      throw new BadRequestException(
+        'Règle EF-012 : Une écriture doit comporter au moins 2 lignes pour être validée.',
+      );
+    }
+
+    const totalDebit = lignes.reduce((s: number, l: any) => s + Number(l.montantDebit || 0), 0);
+    const totalCredit = lignes.reduce((s: number, l: any) => s + Number(l.montantCredit || 0), 0);
+    if (Math.abs(totalDebit - totalCredit) > 0.01) {
+      throw new BadRequestException(
+        `Règle EF-011 : Écriture déséquilibrée (Débit=${totalDebit.toFixed(2)}, Crédit=${totalCredit.toFixed(2)}).`,
+      );
     }
 
     // Décision = VALIDEE
@@ -119,7 +145,7 @@ export class ValidationService {
       data: { mouvemente: true },
     });
 
-    // 4. Trace dans l'historique de validation
+    // 4. Trace dans l'historique de validation (EF-030)
     await (this.prisma as any).comptaValidationHistorique.create({
       data: {
         ecritureId,
@@ -129,7 +155,14 @@ export class ValidationService {
       },
     });
 
-    // 5. Mettre à jour le cache de solde compta_solde_periodique
+    // 5. Trace dans le journal d'audit (UC-20)
+    await this.auditService.tracer(tenantId, 'VALIDATION', 'VALIDATION_ECRITURE', userId || 'SYSTEM', {
+      entiteType: 'ComptaEcriture',
+      entiteId: ecritureId,
+      detailsJson: { numEcriture, lotValidationId },
+    }).catch(() => {});
+
+    // 6. Mettre à jour le cache de solde compta_solde_periodique (EF-036)
     await this.updateSoldesPeriodiques(tenantId, ecriture.periodeId, ecriture.lignes);
 
     return updated;

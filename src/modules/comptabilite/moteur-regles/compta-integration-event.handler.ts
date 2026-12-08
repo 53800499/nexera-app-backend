@@ -106,12 +106,15 @@ export class ComptaIntegrationEventHandler implements OnModuleInit {
     const payload = event.payload || {};
     const referenceExterne =
       payload.number ||
+      payload.invoiceNumber ||
+      payload.paymentNumber ||
+      payload.reference ||
+      payload.code ||
       payload.invoiceId ||
       payload.paymentId ||
       payload.sessionId ||
       payload.cyclePaieId ||
       payload.rapportFraisId ||
-      payload.reference ||
       `EVT-${Date.now()}`;
 
     try {

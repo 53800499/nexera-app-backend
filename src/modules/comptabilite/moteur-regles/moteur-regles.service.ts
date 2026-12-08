@@ -4,10 +4,14 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
+import { AuditService } from '../etats-financiers/audit.service';
 
 @Injectable()
 export class MoteurReglesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
 
   private formatRegle(r: any) {
     if (!r) return r;
@@ -38,6 +42,7 @@ export class MoteurReglesService {
    * Lister les règles de comptabilisation actives du tenant
    */
   async getRegles(tenantId: string) {
+    if (!tenantId) return [];
     const list = await (this.prisma as any).comptaRegleComptabilisation.findMany({
       where: { tenantId },
       include: {
@@ -82,6 +87,11 @@ export class MoteurReglesService {
         journalCible: true,
       },
     });
+    await this.auditService.tracer(tenantId, 'MOTEUR_REGLES', 'CREATION_REGLE', userId || 'SYSTEM', {
+      entiteType: 'ComptaRegleComptabilisation',
+      entiteId: created.id,
+      detailsJson: { typeEvenement: dto.typeEvenement },
+    }).catch(() => {});
     return this.formatRegle(created);
   }
 
@@ -118,6 +128,10 @@ export class MoteurReglesService {
         journalCible: true,
       },
     });
+    await this.auditService.tracer(tenantId, 'MOTEUR_REGLES', 'MODIFICATION_REGLE', userId || 'SYSTEM', {
+      entiteType: 'ComptaRegleComptabilisation',
+      entiteId: id,
+    }).catch(() => {});
     return this.formatRegle(updated);
   }
 
@@ -273,6 +287,64 @@ export class MoteurReglesService {
     }
   }
 
+  private formatEvenementLibelle(
+    typeEvenement: string,
+    referenceExterne: string,
+    payload: any = {},
+  ): { libelle: string; refPiece: string } {
+    if (payload?.libelle && String(payload.libelle).trim()) {
+      const refRaw = String(referenceExterne || '').trim();
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(refRaw);
+      const refPiece = isUuid ? `REF-${refRaw.slice(0, 8).toUpperCase()}` : refRaw.slice(0, 50);
+      return { libelle: String(payload.libelle).trim(), refPiece };
+    }
+
+    const eventLabels: Record<string, string> = {
+      'payment.recorded': 'Encaissement règlement client',
+      'payment.received': 'Encaissement règlement client',
+      'payment.cancelled': 'Annulation règlement client',
+      'invoice.issued': 'Facture client émise',
+      'credit_note.issued': 'Avoir client émis',
+      'invoice.cancelled': 'Annulation facture client',
+      'payroll.cycle.validated': 'Validation cycle de paie',
+      'rh.payroll.cycle_validated': 'Validation cycle de paie',
+      'expense_report.approved': 'Note de frais approuvée',
+      'ndf.report_approved': 'Note de frais approuvée',
+      'ndf.expense_approved': 'Note de frais approuvée',
+      'stock.inventory_closed': 'Clôture inventaire stock',
+      'stock.valuation_updated': 'Valorisation des stocks',
+      'stock.valuation_computed': 'Valorisation des stocks',
+      'fiscalite.tva.liquidee': 'Liquidation de la TVA',
+      'fiscalite.tva.payee': 'Règlement de la TVA',
+      'fiscalite.is.valide': 'Validation impôt sur les sociétés (IS)',
+      'fiscalite.is.acompte_paye': 'Acompte impôt sur les sociétés (IS)',
+    };
+
+    const baseLabel = eventLabels[typeEvenement] || typeEvenement.replace(/[._]/g, ' ');
+    const explicitRef = String(
+      payload?.number ||
+        payload?.invoiceNumber ||
+        payload?.paymentNumber ||
+        payload?.reference ||
+        payload?.code ||
+        '',
+    ).trim();
+    const rawRef = explicitRef || String(referenceExterne || '').trim();
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawRef);
+    const readableRef = isUuid ? `Réf. ${rawRef.slice(0, 8).toUpperCase()}` : rawRef;
+    const tiers = payload?.clientName || payload?.customerName || payload?.tiersNom || '';
+    const refPiece = isUuid ? `REF-${rawRef.slice(0, 8).toUpperCase()}` : rawRef.slice(0, 50);
+
+    const parts = [baseLabel];
+    if (tiers) parts.push(String(tiers).trim());
+    if (readableRef) parts.push(`(${readableRef})`);
+
+    return {
+      libelle: parts.join(' ').slice(0, 255),
+      refPiece,
+    };
+  }
+
   /**
    * Logique interne de mapping et création de l'écriture BROUILLON
    */
@@ -357,11 +429,12 @@ export class MoteurReglesService {
         totDebit += debit;
         totCredit += credit;
 
+        const formattedEvt = this.formatEvenementLibelle(evenement.typeEvenement, evenement.referenceExterne, payload);
         lignesData.push({
           ordre: i + 1,
           compteId: compte.id,
           compteAuxiliaireId: lp.compteAuxiliaireId || null,
-          libelleLigne: lp.libelleLigne || payload.libelle || `Opération ${evenement.referenceExterne}`,
+          libelleLigne: lp.libelleLigne || formattedEvt.libelle,
           montantDebit: debit,
           montantCredit: credit,
         });
@@ -381,6 +454,7 @@ export class MoteurReglesService {
         return 'MOTEUR_REGLES';
       };
 
+      const formattedEvt = this.formatEvenementLibelle(evenement.typeEvenement, evenement.referenceExterne, payload);
       return (this.prisma as any).comptaEcriture.create({
         data: {
           tenantId,
@@ -389,8 +463,8 @@ export class MoteurReglesService {
           journalId: journal.id,
           evenementSourceId: evenement.id,
           dateEcriture,
-          libelle: payload.libelle || `Événement ${evenement.moduleSource} - ${evenement.referenceExterne}`,
-          refPiece: evenement.referenceExterne,
+          libelle: formattedEvt.libelle,
+          refPiece: formattedEvt.refPiece,
           datePiece: payload.datePiece ? new Date(payload.datePiece) : dateEcriture,
           statut: 'BROUILLON', // Toujours brouillon (EF-019)
           origine: resolveOrigine(evenement.moduleSource),
@@ -574,6 +648,7 @@ export class MoteurReglesService {
     }
     const montantTva = Math.max(0, Math.round((montantTotal - montantHt) * 100) / 100);
 
+    const formattedEvt = this.formatEvenementLibelle(evenement.typeEvenement, evenement.referenceExterne, payload);
     const lignes: any[] = [];
 
     // Schéma pour les avoirs et annulations de factures :
@@ -585,7 +660,7 @@ export class MoteurReglesService {
       lignes.push({
         ordre: 1,
         compteId: compteDebitId, // 7011
-        libelleLigne: `${payload.libelle || evenement.typeEvenement} (HT)`,
+        libelleLigne: `${formattedEvt.libelle} (HT)`.slice(0, 255),
         montantDebit: Math.round(montantHt * 100) / 100,
         montantCredit: 0,
       });
@@ -604,7 +679,7 @@ export class MoteurReglesService {
         ordre: lignes.length + 1,
         compteId: compteCreditId, // 4111
         compteAuxiliaireId: payload.compteAuxiliaireId || null,
-        libelleLigne: payload.libelle || `Avoir ${evenement.referenceExterne}`,
+        libelleLigne: formattedEvt.libelle,
         montantDebit: 0,
         montantCredit: Math.round(montantTotal * 100) / 100,
       });
@@ -617,7 +692,7 @@ export class MoteurReglesService {
         ordre: 1,
         compteId: compteDebitId,
         compteAuxiliaireId: payload.compteAuxiliaireId || null,
-        libelleLigne: payload.libelle || `${evenement.typeEvenement} - ${evenement.referenceExterne}`,
+        libelleLigne: formattedEvt.libelle,
         montantDebit: Math.round(montantTotal * 100) / 100,
         montantCredit: 0,
       });
@@ -628,7 +703,7 @@ export class MoteurReglesService {
         lignes.push({
           ordre: 2,
           compteId: compteCreditId,
-          libelleLigne: `${payload.libelle || evenement.typeEvenement} HT`,
+          libelleLigne: `${formattedEvt.libelle} (HT)`.slice(0, 255),
           montantDebit: 0,
           montantCredit: Math.round(montantHt * 100) / 100,
         });
@@ -644,7 +719,7 @@ export class MoteurReglesService {
         lignes.push({
           ordre: 2,
           compteId: compteCreditId,
-          libelleLigne: payload.libelle || `${evenement.typeEvenement} ${evenement.referenceExterne}`,
+          libelleLigne: formattedEvt.libelle,
           montantDebit: 0,
           montantCredit: Math.round(montantTotal * 100) / 100,
         });
@@ -659,8 +734,8 @@ export class MoteurReglesService {
         journalId: journal.id,
         evenementSourceId: evenement.id,
         dateEcriture,
-        libelle: payload.libelle || `Opération ${evenement.referenceExterne}`,
-        refPiece: evenement.referenceExterne,
+        libelle: formattedEvt.libelle,
+        refPiece: formattedEvt.refPiece,
         datePiece: payload.datePiece ? new Date(payload.datePiece) : dateEcriture,
         statut: 'BROUILLON', // Toujours BROUILLON (EF-019)
         origine: (() => {

@@ -5,14 +5,45 @@ import {
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
+import { AuditService } from '../etats-financiers/audit.service';
 
 @Injectable()
 export class LettrageRapprochementService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
 
   // =========================================================================
   // UC-10 : LETTRAGE DES COMPTES DE TIERS
   // =========================================================================
+
+  /**
+   * Récupère les lignes déjà lettrées pour un compte auxiliaire donné (UC-10 délettrage)
+   */
+  async getLignesLettrees(tenantId: string, compteAuxiliaireId: string) {
+    return (this.prisma as any).comptaEcritureLigne.findMany({
+      where: {
+        compteAuxiliaireId,
+        lettrageId: { not: null },
+        ecriture: {
+          tenantId,
+          statut: 'VALIDEE',
+        },
+      },
+      include: {
+        compte: true,
+        compteAuxiliaire: true,
+        lettrage: true,
+        ecriture: {
+          include: {
+            journal: true,
+          },
+        },
+      },
+      orderBy: [{ lettrage: { lettreLe: 'desc' } }, { ecriture: { dateEcriture: 'asc' } }],
+    });
+  }
 
   /**
    * Récupère les lignes non lettrées pour un compte auxiliaire donné
@@ -104,11 +135,16 @@ export class LettrageRapprochementService {
       },
     });
 
-    // Mettre à jour les lignes avec l'id du lettrage
     await (this.prisma as any).comptaEcritureLigne.updateMany({
       where: { id: { in: dto.ligneIds } },
       data: { lettrageId: lettrage.id },
     });
+
+    await this.auditService.tracer(tenantId, 'LETTRAGE', 'LETTRAGE_MANUEL', userId || 'SYSTEM', {
+      entiteType: 'ComptaLettrage',
+      entiteId: lettrage.id,
+      detailsJson: { codeLettre, nbLignes: lignes.length, statut },
+    }).catch(() => {});
 
     return {
       lettrage,
@@ -204,10 +240,18 @@ export class LettrageRapprochementService {
     });
 
     // Marquer le lettrage comme délettré
-    return (this.prisma as any).comptaLettrage.update({
+    const updated = await (this.prisma as any).comptaLettrage.update({
       where: { id: lettrageId },
       data: { delettre: true },
     });
+
+    await this.auditService.tracer(tenantId, 'LETTRAGE', 'DELETTRAGE', userId || 'SYSTEM', {
+      entiteType: 'ComptaLettrage',
+      entiteId: lettrageId,
+      detailsJson: { codeLettre: lettrage.codeLettre },
+    }).catch(() => {});
+
+    return updated;
   }
 
   private async genererProchainCodeLettre(
@@ -326,10 +370,10 @@ export class LettrageRapprochementService {
       throw new NotFoundException('Relevé introuvable.');
     }
 
-    const compteTresorerieId = releve.journal.compteContrepartieId;
+    const compteTresorerieId = releve.journal.compteTresorerieId;
     if (!compteTresorerieId) {
       throw new BadRequestException(
-        'Le journal de banque doit posséder un compte de contrepartie défini (ex. 521).',
+        'Le journal de banque doit posséder un compte de trésorerie défini (ex. 521).',
       );
     }
 
@@ -490,7 +534,7 @@ export class LettrageRapprochementService {
     );
 
     // Écritures comptables du journal non rapprochées
-    const compteTresorerieId = releve.journal.compteContrepartieId;
+    const compteTresorerieId = releve.journal.compteTresorerieId;
     const ecrituresNonRapprochees = compteTresorerieId
       ? await (this.prisma as any).comptaEcritureLigne.findMany({
           where: {

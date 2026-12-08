@@ -34,6 +34,7 @@ export class ValidationController {
     @Query('exerciceId') exerciceId?: string,
   ) {
     const tenantId = req.user?.tenantId || req.tenantId;
+    if (!tenantId) return [];
     const where: any = {
       tenantId,
       statut: { in: ['EN_ATTENTE_VALIDATION', 'BROUILLON'] },
@@ -66,21 +67,11 @@ export class ValidationController {
   ) {
     const tenantId = req.user?.tenantId || req.tenantId;
     const userId = req.user?.id || req.user?.userId || req.user?.sub;
-    const userRoles = Array.isArray(req.user?.roles)
-      ? req.user.roles
-      : req.user?.role
-        ? [req.user.role]
-        : [];
-    const isSuperviseurOrAdmin = userRoles.some((r: string) =>
-      ['ADMIN', 'CEO', 'SUPER_ADMIN', 'admin', 'dirigeant', 'CABINET_ADMIN'].includes(r),
-    );
     return this.validationService.deciderEcriture(
       tenantId,
       ecritureId,
       dto,
       userId,
-      undefined,
-      isSuperviseurOrAdmin,
     );
   }
 

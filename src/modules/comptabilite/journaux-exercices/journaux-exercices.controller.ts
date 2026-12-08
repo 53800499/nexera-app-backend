@@ -18,6 +18,7 @@ import {
   CreateExerciceDto,
   CreateJournalDto,
   ReouvertureExerciceDto,
+  UpdateJournalDto,
 } from '../dto/compta.dto';
 
 @ApiTags('compta-journaux-exercices')
@@ -44,6 +45,19 @@ export class JournauxExercicesController {
     const tenantId = req.user?.tenantId || req.tenantId;
     const userId = req.user?.id || req.user?.userId || req.user?.sub;
     return this.service.createJournal(tenantId, dto, userId);
+  }
+
+  @Put('journaux/:id')
+  @Permissions('compta.write')
+  @ApiOperation({ summary: 'Modifier un journal comptable (libellé, compte de trésorerie)' })
+  async updateJournal(
+    @Request() req: any,
+    @Param('id') id: string,
+    @Body() dto: UpdateJournalDto,
+  ) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    const userId = req.user?.id || req.user?.userId || req.user?.sub;
+    return this.service.updateJournal(tenantId, id, dto, userId);
   }
 
   // ---------------- EXERCICES ----------------
@@ -146,5 +160,23 @@ export class JournauxExercicesController {
     const tenantId = req.user?.tenantId || req.tenantId;
     const userId = req.user?.id || req.user?.userId || req.user?.sub;
     return this.service.archiverExercice(tenantId, id, userId);
+  }
+
+  @Post('exercices/:id/a-nouveaux')
+  @Permissions('compta.cloture.manage')
+  @ApiOperation({ summary: 'Générer l’écriture À-Nouveaux REPORT depuis l’exercice précédent clôturé (EF-051)' })
+  async genererANouveaux(
+    @Request() req: any,
+    @Param('id') exerciceCibleId: string,
+    @Body() body: { exercicePrecedentId: string },
+  ) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    const userId = req.user?.id || req.user?.userId || req.user?.sub;
+    return this.service.genererANouveaux(
+      tenantId,
+      body.exercicePrecedentId,
+      exerciceCibleId,
+      userId,
+    );
   }
 }

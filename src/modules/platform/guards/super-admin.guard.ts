@@ -24,7 +24,7 @@ export class SuperAdminGuard implements CanActivate {
 
     const isExplicitSuperAdmin = Boolean(user.isSuperAdmin);
     const hasSuperAdminRole = roles.some((r) =>
-      ['SUPER_ADMIN', 'SUPERADMIN', 'PLATFORM_ADMIN', 'ADMIN'].includes(r),
+      ['SUPER_ADMIN', 'SUPERADMIN', 'PLATFORM_ADMIN'].includes(r),
     );
 
     if (!isExplicitSuperAdmin && !hasSuperAdminRole) {

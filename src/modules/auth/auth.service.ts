@@ -271,7 +271,7 @@ export class AuthService {
     const isSuperAdmin = Boolean(
       user.isSuperAdmin ||
         user.roles?.some((ur: any) =>
-          ['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN'].includes(ur.role?.code?.toUpperCase()),
+          ['SUPER_ADMIN', 'SUPERADMIN', 'PLATFORM_ADMIN'].includes(ur.role?.code?.toUpperCase()),
         ),
     );
 
@@ -333,7 +333,7 @@ export class AuthService {
     const isSuperAdmin = Boolean(
       user.isSuperAdmin ||
         user.roles?.some((ur: any) =>
-          ['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN'].includes(ur.role?.code?.toUpperCase()),
+          ['SUPER_ADMIN', 'SUPERADMIN', 'PLATFORM_ADMIN'].includes(ur.role?.code?.toUpperCase()),
         ),
     );
 
@@ -372,7 +372,7 @@ export class AuthService {
 
     const tenantType = user.tenant?.type ?? TenantType.company;
     const isSuperAdmin = Boolean(
-      user.isSuperAdmin || roles.some((r) => ['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN'].includes(r.toUpperCase())),
+      user.isSuperAdmin || roles.some((r) => ['SUPER_ADMIN', 'SUPERADMIN', 'PLATFORM_ADMIN'].includes(r.toUpperCase())),
     );
 
     const payload: JwtPayload = {

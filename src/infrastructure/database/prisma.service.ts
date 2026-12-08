@@ -24,6 +24,10 @@ export class PrismaService
       connectionTimeoutMillis: 10000,
     });
 
+    pool.on('error', (err) => {
+      console.error('[PrismaService] PostgreSQL pool idle client error:', err.message);
+    });
+
     super({
       adapter: new PrismaPg(pool),
     });

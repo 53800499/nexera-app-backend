@@ -46,6 +46,7 @@ export class AuditService {
       limite?: number;
     },
   ) {
+    if (!tenantId) return [];
     const where: any = { tenantId };
     if (filters.categorie) where.categorie = filters.categorie;
     if (filters.action) where.action = { contains: filters.action, mode: 'insensitive' };
@@ -56,10 +57,46 @@ export class AuditService {
       if (filters.dateFin) where.horodatage.lte = new Date(filters.dateFin);
     }
 
-    return (this.prisma as any).comptaJournalAudit.findMany({
+    const logs = await (this.prisma as any).comptaJournalAudit.findMany({
       where,
       orderBy: { horodatage: 'desc' },
       take: filters.limite || 100,
+    });
+
+    const uuidRegex =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const userIds: string[] = Array.from(
+      new Set<string>(
+        logs
+          .map((l: any) => l.acteurId)
+          .filter((id: any): id is string => typeof id === 'string' && uuidRegex.test(id)),
+      ),
+    );
+
+    const userMap = new Map<string, { nom: string; email: string }>();
+    if (userIds.length > 0) {
+      const users = await this.prisma.user
+        .findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, firstName: true, lastName: true, email: true },
+        })
+        .catch(() => []);
+      for (const u of users) {
+        const fullName = [u.firstName, u.lastName].filter(Boolean).join(' ').trim();
+        userMap.set(u.id, {
+          nom: fullName || u.email,
+          email: u.email,
+        });
+      }
+    }
+
+    return logs.map((l: any) => {
+      const u = userMap.get(l.acteurId);
+      return {
+        ...l,
+        acteurNom: u?.nom ?? null,
+        acteurEmail: u?.email ?? null,
+      };
     });
   }
 }

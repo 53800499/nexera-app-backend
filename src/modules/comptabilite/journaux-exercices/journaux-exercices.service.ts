@@ -7,20 +7,28 @@ import {
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
+import { AuditService } from '../etats-financiers/audit.service';
+import { FecService } from '../etats-financiers/fec.service';
 import {
   ClotureExerciceDto,
   CreateExerciceDto,
   CreateJournalDto,
   ReouvertureExerciceDto,
+  UpdateJournalDto,
 } from '../dto/compta.dto';
 
 @Injectable()
 export class JournauxExercicesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+    private readonly fecService: FecService,
+  ) {}
 
   // ---------------- JOURNAUX ----------------
 
   async listJournaux(tenantId: string) {
+    if (!tenantId) return [];
     return (this.prisma as any).comptaJournal.findMany({
       where: { tenantId },
       include: { compteTresorerie: true },
@@ -51,12 +59,40 @@ export class JournauxExercicesService {
         codeJournal,
         libelle: dto.libelle,
         typeJournal,
-        compteTresorerieId: dto.compteTresorerieId,
-        moduleSourceDefaut: dto.moduleSourceDefaut,
+        compteTresorerieId: dto.compteTresorerieId || null,
+        moduleSourceDefaut: dto.moduleSourceDefaut || null,
         creePar: userId,
       },
       include: { compteTresorerie: true },
     });
+  }
+
+  async updateJournal(tenantId: string, id: string, dto: UpdateJournalDto, userId: string) {
+    const journal = await (this.prisma as any).comptaJournal.findFirst({
+      where: { id, tenantId },
+    });
+    if (!journal) {
+      throw new NotFoundException('Journal comptable introuvable.');
+    }
+
+    const updated = await (this.prisma as any).comptaJournal.update({
+      where: { id },
+      data: {
+        ...(dto.libelle ? { libelle: dto.libelle } : {}),
+        ...(dto.compteTresorerieId !== undefined ? { compteTresorerieId: dto.compteTresorerieId || null } : {}),
+        ...(dto.moduleSourceDefaut !== undefined ? { moduleSourceDefaut: dto.moduleSourceDefaut || null } : {}),
+        modifiePar: userId,
+      },
+      include: { compteTresorerie: true },
+    });
+
+    await this.auditService.tracer(tenantId, 'PARAMETRAGE', 'MODIFICATION_JOURNAL', userId || 'SYSTEM', {
+      entiteType: 'ComptaJournal',
+      entiteId: id,
+      detailsJson: { codeJournal: journal.codeJournal, libelle: updated.libelle },
+    }).catch(() => {});
+
+    return updated;
   }
 
   // ---------------- EXERCICES & PÉRIODES ----------------
@@ -113,6 +149,7 @@ export class JournauxExercicesService {
   }
 
   async listExercices(tenantId: string) {
+    if (!tenantId) return [];
     const list = await (this.prisma as any).comptaExercice.findMany({
       where: { tenantId },
       include: {
@@ -125,6 +162,7 @@ export class JournauxExercicesService {
   }
 
   async getExerciceActif(tenantId: string) {
+    if (!tenantId) return null;
     let ex = await (this.prisma as any).comptaExercice.findFirst({
       where: { tenantId, statut: 'OUVERT' },
       include: {
@@ -151,6 +189,16 @@ export class JournauxExercicesService {
 
     if (dFin <= dDebut) {
       throw new BadRequestException('La date de fin doit être postérieure à la date de début.');
+    }
+
+    // EF-049 : Un seul exercice au statut OUVERT à la fois
+    const exerciceOuvert = await (this.prisma as any).comptaExercice.findFirst({
+      where: { tenantId, statut: 'OUVERT' },
+    });
+    if (exerciceOuvert) {
+      throw new BadRequestException(
+        'Règle EF-049 : Un exercice comptable est déjà OUVERT. Veuillez le clôturer avant d’ouvrir un nouvel exercice.',
+      );
     }
 
     const ex = await (this.prisma as any).comptaExercice.create({
@@ -190,11 +238,197 @@ export class JournauxExercicesService {
       current.setMonth(current.getMonth() + 1);
     }
 
+    // EF-051 : Reprise automatique des soldes de bilan (À Nouveaux) du dernier exercice clôturé/archivé
+    const exercicePrecedent = await (this.prisma as any).comptaExercice.findFirst({
+      where: {
+        tenantId,
+        id: { not: ex.id },
+        dateFin: { lt: dDebut },
+        statut: { in: ['CLOTURE', 'ARCHIVE'] },
+      },
+      orderBy: { dateFin: 'desc' },
+    });
+    if (exercicePrecedent) {
+      await this.genererANouveaux(tenantId, exercicePrecedent.id, ex.id, userId).catch(() => {});
+    }
+
     const created = await (this.prisma as any).comptaExercice.findUnique({
       where: { id: ex.id },
       include: { periodes: { orderBy: { anneeMois: 'asc' } } },
     });
     return this.formatExercice(created);
+  }
+
+  /**
+   * EF-051 / EF-071 : Générer les écritures À Nouveaux (journal AN, libellé REPORT)
+   */
+  async genererANouveaux(
+    tenantId: string,
+    exercicePrecedentId: string,
+    exerciceCibleId: string,
+    userId: string,
+  ) {
+    const [exPrec, exCible] = await Promise.all([
+      (this.prisma as any).comptaExercice.findFirst({ where: { id: exercicePrecedentId, tenantId } }),
+      (this.prisma as any).comptaExercice.findFirst({
+        where: { id: exerciceCibleId, tenantId },
+        include: { periodes: { orderBy: { anneeMois: 'asc' } } },
+      }),
+    ]);
+
+    if (!exPrec || !exCible) {
+      throw new NotFoundException('Exercice source ou cible introuvable pour les à-nouveaux.');
+    }
+
+    if (exCible.statut === 'ARCHIVE') {
+      throw new ForbiddenException('Impossible de générer des à-nouveaux sur un exercice archivé.');
+    }
+
+    // Assurer l'existence du journal système AN
+    let journalAn = await (this.prisma as any).comptaJournal.findFirst({
+      where: { tenantId, typeJournal: 'A_NOUVEAUX' },
+    });
+    if (!journalAn) {
+      journalAn = await (this.prisma as any).comptaJournal.create({
+        data: {
+          tenantId,
+          codeJournal: 'AN',
+          libelle: 'Journal des À-Nouveaux',
+          typeJournal: 'A_NOUVEAUX',
+          journalSysteme: true,
+          creePar: userId,
+        },
+      });
+    }
+
+    // Éviter la duplication si un REPORT existe déjà
+    const dejaPresent = await (this.prisma as any).comptaEcriture.findFirst({
+      where: {
+        tenantId,
+        exerciceId: exCible.id,
+        journalId: journalAn.id,
+        libelle: 'REPORT',
+      },
+    });
+    if (dejaPresent) {
+      return { alreadyExists: true, ecritureId: dejaPresent.id, message: 'Écriture À-Nouveaux REPORT déjà générée.' };
+    }
+
+    const premierePeriode = exCible.periodes?.[0];
+    if (!premierePeriode) {
+      throw new BadRequestException('Aucune période disponible sur l’exercice cible.');
+    }
+
+    const lignes = await (this.prisma as any).comptaEcritureLigne.findMany({
+      where: {
+        ecriture: {
+          tenantId,
+          exerciceId: exPrec.id,
+          statut: 'VALIDEE',
+        },
+      },
+      include: { compte: true },
+    });
+
+    if (lignes.length === 0) {
+      return { skipped: true, message: 'Aucune écriture validée sur l’exercice précédent.' };
+    }
+
+    // Agréger les soldes de bilan (classes 1 à 5) et le résultat (classes 6 & 7)
+    const soldesBilan = new Map<string, { compteId: string; net: number }>();
+    let totalCharges = 0;
+    let totalProduits = 0;
+
+    for (const l of lignes) {
+      const cls = l.compte?.classe;
+      const deb = Number(l.montantDebit || 0);
+      const cred = Number(l.montantCredit || 0);
+      if (cls >= 1 && cls <= 5) {
+        const cur = soldesBilan.get(l.compteId) || { compteId: l.compteId, net: 0 };
+        cur.net += deb - cred;
+        soldesBilan.set(l.compteId, cur);
+      } else if (cls === 6) {
+        totalCharges += deb - cred;
+      } else if (cls === 7) {
+        totalProduits += cred - deb;
+      }
+    }
+
+    const resultatNet = totalProduits - totalCharges;
+    if (Math.abs(resultatNet) > 0.01) {
+      const numResultat = resultatNet >= 0 ? '131' : '139';
+      let compteRes = await (this.prisma as any).comptaCompte.findFirst({
+        where: { tenantId, numeroCompte: { startsWith: numResultat } },
+      });
+      if (!compteRes) {
+        compteRes = await (this.prisma as any).comptaCompte.create({
+          data: {
+            tenantId,
+            numeroCompte: numResultat,
+            libelle: resultatNet >= 0 ? 'Résultat net : Bénéfice' : 'Résultat net : Perte',
+            classe: 1,
+            statut: 'ACTIF',
+            creePar: userId,
+          },
+        });
+      }
+      const curRes = soldesBilan.get(compteRes.id) || { compteId: compteRes.id, net: 0 };
+      // Bénéfice -> créditeur (négatif en net débiteur), Perte -> débiteur (positif)
+      curRes.net -= resultatNet;
+      soldesBilan.set(compteRes.id, curRes);
+    }
+
+    const lignesReport: any[] = [];
+    let ordre = 1;
+    for (const entry of soldesBilan.values()) {
+      if (Math.abs(entry.net) < 0.01) continue;
+      lignesReport.push({
+        ordre: ordre++,
+        compteId: entry.compteId,
+        libelleLigne: 'REPORT',
+        montantDebit: entry.net > 0 ? Math.round(entry.net * 100) / 100 : 0,
+        montantCredit: entry.net < 0 ? Math.round(Math.abs(entry.net) * 100) / 100 : 0,
+      });
+    }
+
+    if (lignesReport.length < 2) {
+      return { skipped: true, message: 'Soldes de bilan nuls : aucune écriture REPORT nécessaire.' };
+    }
+
+    const annee = new Date(exCible.dateDebut).getFullYear();
+    const numEcriture = `${journalAn.codeJournal}-${annee}-00001`;
+
+    const createdReport = await (this.prisma as any).comptaEcriture.create({
+      data: {
+        tenantId,
+        exerciceId: exCible.id,
+        periodeId: premierePeriode.id,
+        journalId: journalAn.id,
+        numEcriture,
+        dateEcriture: exCible.dateDebut,
+        refPiece: `AN-${annee}`,
+        datePiece: exCible.dateDebut,
+        libelle: 'REPORT',
+        statut: 'VALIDEE',
+        origine: 'MANUELLE',
+        saisiPar: userId || 'SYSTEM',
+        creePar: userId || 'SYSTEM',
+        lignes: { create: lignesReport },
+      },
+    });
+
+    await this.auditService.tracer(tenantId, 'CLOTURE', 'GENERATION_A_NOUVEAUX', userId || 'SYSTEM', {
+      entiteType: 'ComptaEcriture',
+      entiteId: createdReport.id,
+      detailsJson: { numEcriture, nbLignes: lignesReport.length, exercicePrecedentId },
+    }).catch(() => {});
+
+    return {
+      ecritureId: createdReport.id,
+      numEcriture,
+      nbLignes: lignesReport.length,
+      message: `Écriture À-Nouveaux « REPORT » (${numEcriture}) générée avec ${lignesReport.length} ligne(s).`,
+    };
   }
 
   async cloturerPeriode(tenantId: string, periodeId: string, userId: string) {
@@ -209,6 +443,20 @@ export class JournauxExercicesService {
 
     if (periode.statut === 'CLOTUREE') {
       throw new BadRequestException('Cette période est déjà clôturée.');
+    }
+
+    // EF-048 : Clôture séquentielle des périodes antérieures de l'exercice
+    const periodesPrecedentesOuvertes = await (this.prisma as any).comptaPeriode.count({
+      where: {
+        exerciceId: periode.exerciceId,
+        anneeMois: { lt: periode.anneeMois },
+        statut: 'OUVERTE',
+      },
+    });
+    if (periodesPrecedentesOuvertes > 0) {
+      throw new BadRequestException(
+        `Règle EF-048 : Clôture séquentielle requise. Veuillez d'abord clôturer les ${periodesPrecedentesOuvertes} période(s) antérieure(s).`,
+      );
     }
 
     // Vérifier s'il reste des écritures en BROUILLON dans cette période
@@ -233,6 +481,13 @@ export class JournauxExercicesService {
         cloturePar: userId,
       },
     });
+
+    await this.auditService.tracer(tenantId, 'CLOTURE', 'CLOTURE_PERIODE', userId || 'SYSTEM', {
+      entiteType: 'ComptaPeriode',
+      entiteId: periodeId,
+      detailsJson: { anneeMois: periode.anneeMois, exerciceId: periode.exerciceId },
+    }).catch(() => {});
+
     return this.formatPeriode(updated);
   }
 
@@ -258,32 +513,42 @@ export class JournauxExercicesService {
       );
     }
 
-    // Calcul automatique du résultat net si non fourni (Total Produits classe 7 - Total Charges classe 6)
-    let resultatCalcule = dto.resultatNet;
-    if (resultatCalcule === undefined) {
-      const lignes = await (this.prisma as any).comptaEcritureLigne.findMany({
-        where: {
-          ecriture: {
-            exerciceId,
-            statut: 'VALIDEE',
-          },
+    // Contrôle d'équilibre global de la balance (EF-037) et calcul du résultat net (7 - 6)
+    const lignes = await (this.prisma as any).comptaEcritureLigne.findMany({
+      where: {
+        ecriture: {
+          exerciceId,
+          statut: 'VALIDEE',
         },
-        include: { compte: true },
-      });
+      },
+      include: { compte: true },
+    });
 
-      let totalCharges = 0; // Classe 6
-      let totalProduits = 0; // Classe 7
+    let totalBalanceDebit = 0;
+    let totalBalanceCredit = 0;
+    let totalCharges = 0; // Classe 6
+    let totalProduits = 0; // Classe 7
 
-      for (const l of lignes) {
-        if (l.compte.classe === 6) {
-          totalCharges += Number(l.montantDebit) - Number(l.montantCredit);
-        } else if (l.compte.classe === 7) {
-          totalProduits += Number(l.montantCredit) - Number(l.montantDebit);
-        }
+    for (const l of lignes) {
+      const deb = Number(l.montantDebit || 0);
+      const cred = Number(l.montantCredit || 0);
+      totalBalanceDebit += deb;
+      totalBalanceCredit += cred;
+      if (l.compte?.classe === 6) {
+        totalCharges += deb - cred;
+      } else if (l.compte?.classe === 7) {
+        totalProduits += cred - deb;
       }
-
-      resultatCalcule = totalProduits - totalCharges;
     }
+
+    if (Math.abs(totalBalanceDebit - totalBalanceCredit) > 0.01) {
+      throw new BadRequestException(
+        `Règle EF-037 : Impossible de clôturer l'exercice, la balance générale est déséquilibrée (Débit=${totalBalanceDebit.toFixed(2)}, Crédit=${totalBalanceCredit.toFixed(2)}).`,
+      );
+    }
+
+    const resultatCalcule =
+      dto.resultatNet !== undefined ? dto.resultatNet : totalProduits - totalCharges;
 
     const updated = await (this.prisma as any).comptaExercice.update({
       where: { id: exerciceId },
@@ -298,6 +563,13 @@ export class JournauxExercicesService {
         reouvertures: { orderBy: { dateReouverture: 'desc' } },
       },
     });
+
+    await this.auditService.tracer(tenantId, 'CLOTURE', 'CLOTURE_EXERCICE', userId || 'SYSTEM', {
+      entiteType: 'ComptaExercice',
+      entiteId: exerciceId,
+      detailsJson: { resultatNet: resultatCalcule },
+    }).catch(() => {});
+
     return this.formatExercice(updated);
   }
 
@@ -321,6 +593,13 @@ export class JournauxExercicesService {
 
     if (ex.statut !== 'CLOTURE') {
       throw new BadRequestException('Seul un exercice clôturé peut être rouvert pour régularisation.');
+    }
+
+    const periodeCible = await (this.prisma as any).comptaPeriode.findFirst({
+      where: { id: dto.periodeId, exerciceId },
+    });
+    if (!periodeCible) {
+      throw new NotFoundException('La période ciblée n’appartient pas à cet exercice.');
     }
 
     // Trace dans compta_reouverture_exercice
@@ -352,6 +631,13 @@ export class JournauxExercicesService {
         reouvertures: { orderBy: { dateReouverture: 'desc' } },
       },
     });
+
+    await this.auditService.tracer(tenantId, 'CLOTURE', 'REOUVERTURE_EXERCICE', userId || 'SYSTEM', {
+      entiteType: 'ComptaExercice',
+      entiteId: exerciceId,
+      detailsJson: { periodeId: dto.periodeId, motif: dto.motif },
+    }).catch(() => {});
+
     return this.formatExercice(updated);
   }
 
@@ -383,18 +669,36 @@ export class JournauxExercicesService {
       .update(JSON.stringify(ecritures))
       .digest('hex');
 
+    // EF-073 : Génération et scellement automatique du FEC définitif à l'archivage
+    let fecHash = hash;
+    if (ecritures.length > 0) {
+      const fecRes = await this.fecService
+        .genererFec(tenantId, exerciceId, { format: 'TXT_TAB', motifGeneration: 'ARCHIVAGE' }, userId || 'SYSTEM')
+        .catch(() => null);
+      if (fecRes?.empreinteSha256) {
+        fecHash = fecRes.empreinteSha256;
+      }
+    }
+
     const updated = await (this.prisma as any).comptaExercice.update({
       where: { id: exerciceId },
       data: {
         statut: 'ARCHIVE',
         dateArchivage: new Date(),
-        fecHashArchivage: hash,
+        fecHashArchivage: fecHash,
         modifiePar: userId,
       },
       include: {
         periodes: { orderBy: { anneeMois: 'asc' } },
       },
     });
+
+    await this.auditService.tracer(tenantId, 'ARCHIVAGE', 'ARCHIVAGE_EXERCICE', userId || 'SYSTEM', {
+      entiteType: 'ComptaExercice',
+      entiteId: exerciceId,
+      detailsJson: { fecHashArchivage: fecHash, nbEcrituresScellees: ecritures.length },
+    }).catch(() => {});
+
     return this.formatExercice(updated);
   }
 }

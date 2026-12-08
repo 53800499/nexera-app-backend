@@ -7,6 +7,7 @@ export class ContribuableService {
   constructor(private readonly prisma: PrismaService) {}
 
   async getContribuableByTenant(tenantId: string) {
+    if (!tenantId) return null;
     let contribuable = await (this.prisma as any).taxContribuable.findFirst({
       where: { tenantId, isDeleted: false },
       include: {
@@ -19,9 +20,15 @@ export class ContribuableService {
 
     if (!contribuable) {
       // Auto-provision a default taxpayer profile for the tenant if one doesn't exist
-      const regimeReelNormal = await (this.prisma as any).taxRegimeImposition.findFirst({
-        where: { code: 'REEL_NORMAL' },
-      });
+      const regimeReelNormal =
+        (await (this.prisma as any).taxRegimeImposition.findFirst({
+          where: { code: 'REEL_NORMAL' },
+        })) ??
+        (await (this.prisma as any).taxRegimeImposition.findFirst());
+
+      if (!regimeReelNormal) {
+        return null;
+      }
 
       contribuable = await (this.prisma as any).taxContribuable.create({
         data: {
@@ -31,7 +38,7 @@ export class ContribuableService {
           identifiantFiscalUnique: '3201912345678',
           secteurActivite: 'autres',
           zoneAdministrative: '1ère zone',
-          regimeImpositionId: regimeReelNormal?.id || '00000000-0000-0000-0000-000000000001',
+          regimeImpositionId: regimeReelNormal.id,
           centreImpotsRattachement: 'Centre des Impôts des Moyennes Entreprises de Cotonou',
           assujettiTva: true,
           assujettiIs: true,

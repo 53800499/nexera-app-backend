@@ -6,12 +6,14 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { RestitutionsService } from '../restitutions/restitutions.service';
+import { AuditService } from './audit.service';
 
 @Injectable()
 export class EtatsFinanciersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly restitutionsService: RestitutionsService,
+    private readonly auditService: AuditService,
   ) {}
 
   /**
@@ -37,10 +39,12 @@ export class EtatsFinanciersService {
       throw new NotFoundException('Exercice comptable introuvable.');
     }
 
-    const typeEdition = options.typeEdition || 'PROVISOIRE';
-    if (typeEdition === 'DEFINITIF' && exercice.statut === 'OUVERT') {
+    const rawEdition = options.typeEdition || 'PROVISOIRE';
+    const isDefinitif = rawEdition === 'DEFINITIF' || (rawEdition as string) === 'DEFINITIVE';
+    const typeEditionPrisma = isDefinitif ? 'DEFINITIVE' : 'PROVISOIRE';
+    if (isDefinitif && exercice.statut === 'OUVERT') {
       throw new ForbiddenException(
-        'Règle EF-063 : Les états financiers définitifs ne peuvent être générés que sur un exercice au statut CLÔTURÉ ou ARCHIVÉ.',
+        'Règle EF-067 : Les états financiers définitifs ne peuvent être générés que sur un exercice au statut CLÔTURÉ ou ARCHIVÉ.',
       );
     }
 
@@ -140,32 +144,178 @@ export class EtatsFinanciersService {
 
     const bilanEquilibre = Math.abs(totalActif - totalPassif) < 1.0;
 
-    if (typeEdition === 'DEFINITIF' && !bilanEquilibre) {
+    if (isDefinitif && !bilanEquilibre) {
       throw new BadRequestException(
-        `Règle EF-062 : Déséquilibre du bilan détecté ! Total Actif (${totalActif}) != Total Passif (${totalPassif}).`,
+        `Règle EF-066 : Déséquilibre du bilan détecté ! Total Actif (${totalActif}) != Total Passif (${totalPassif}).`,
       );
     }
 
-    // Sauvegarder dans compta_etat_financier_genere
+    // Calcul du CA (comptes 70) et suggestion automatique SN vs SMT (EF-061 / §4.4)
+    const caExercice = balance.lignes
+      .filter((l: any) => String(l.numero).startsWith('70'))
+      .reduce((s: number, l: any) => s + (Number(l.soldeFinalCredit || 0) - Number(l.soldeFinalDebit || 0)), 0);
+
+    const [tenant, seuils, templateBilan] = await Promise.all([
+      (this.prisma as any).tenant.findUnique({ where: { id: tenantId } }).catch(() => null),
+      (this.prisma as any).comptaSeuilSystemeComptable.findFirst({ orderBy: { dateDebutValidite: 'desc' } }).catch(() => null),
+      (this.prisma as any).comptaFinancialStatementTemplate.findFirst({
+        where: { systemeComptable: options.systemeRetenu || 'SN', typeEtat: 'BILAN' },
+        include: { lignes: { orderBy: { ordreAffichage: 'asc' } } },
+        orderBy: { dateDebutValidite: 'desc' },
+      }).catch(() => null),
+    ]);
+
+    const seuilSmt = seuils ? Number(seuils.seuilCaSmt) : 50000000;
+    const systemeSuggere: 'SN' | 'SMT' = caExercice < seuilSmt ? 'SMT' : 'SN';
+    const systemeRetenu: 'SN' | 'SMT' = options.systemeRetenu || (exercice.systemeComptable as 'SN' | 'SMT') || systemeSuggere;
+
+    // Enregistrer la configuration retenue (EF-061)
+    await (this.prisma as any).comptaFinancialStatementConfig.upsert({
+      where: { tenantId_exerciceId: { tenantId, exerciceId } },
+      update: {
+        caReference: caExercice,
+        seuilAppliqueId: seuils?.id || null,
+        systemeRetenu,
+        forceManuellement: systemeRetenu !== systemeSuggere,
+      },
+      create: {
+        tenantId,
+        exerciceId,
+        caReference: caExercice,
+        seuilAppliqueId: seuils?.id || null,
+        systemeRetenu,
+        forceManuellement: systemeRetenu !== systemeSuggere,
+      },
+    }).catch(() => {});
+
+    // Helper pour agréger des comptes par préfixes
+    const sumDebCred = (prefixes: string[], mode: 'DEBIT' | 'CREDIT' | 'NET_DEBIT' | 'NET_CREDIT') => {
+      return balance.lignes
+        .filter((l: any) => prefixes.some((p) => String(l.numero).startsWith(p)))
+        .reduce((acc: number, l: any) => {
+          const d = Number(l.soldeFinalDebit || 0);
+          const c = Number(l.soldeFinalCredit || 0);
+          if (mode === 'DEBIT') return acc + (d - c);
+          if (mode === 'CREDIT') return acc + (c - d);
+          if (mode === 'NET_DEBIT') return acc + Math.max(0, d - c);
+          return acc + Math.max(0, c - d);
+        }, 0);
+    };
+
+    // Postes détaillés du Bilan SYSCOHADA (SN)
+    const postesBilan = [
+      { ref: 'AD', section: 'ACTIF', libelle: 'Immobilisations incorporelles', brut: sumDebCred(['21'], 'DEBIT'), amort: sumDebCred(['281', '291'], 'CREDIT') },
+      { ref: 'AJ', section: 'ACTIF', libelle: 'Terrains', brut: sumDebCred(['22'], 'DEBIT'), amort: sumDebCred(['282', '292'], 'CREDIT') },
+      { ref: 'AK', section: 'ACTIF', libelle: 'Bâtiments', brut: sumDebCred(['23'], 'DEBIT'), amort: sumDebCred(['283', '293'], 'CREDIT') },
+      { ref: 'AM', section: 'ACTIF', libelle: 'Matériel, mobilier et actifs biologiques', brut: sumDebCred(['24'], 'DEBIT'), amort: sumDebCred(['284', '294'], 'CREDIT') },
+      { ref: 'AQ', section: 'ACTIF', libelle: 'Immobilisations financières', brut: sumDebCred(['26', '27'], 'DEBIT'), amort: sumDebCred(['296', '297'], 'CREDIT') },
+      { ref: 'BB', section: 'ACTIF', libelle: 'Stocks et en-cours', brut: sumDebCred(['31', '32', '33', '34', '35', '36', '37', '38'], 'DEBIT'), amort: sumDebCred(['39'], 'CREDIT') },
+      { ref: 'BI', section: 'ACTIF', libelle: 'Clients', brut: sumDebCred(['41'], 'NET_DEBIT'), amort: sumDebCred(['491'], 'CREDIT') },
+      { ref: 'BJ', section: 'ACTIF', libelle: 'Autres créances', brut: sumDebCred(['445', '46', '47'], 'NET_DEBIT'), amort: 0 },
+      { ref: 'BS', section: 'ACTIF', libelle: 'Banques, chèques postaux, caisse et assimilés', brut: sumDebCred(['51', '52', '53', '54', '57'], 'NET_DEBIT'), amort: 0 },
+      { ref: 'CA', section: 'PASSIF', libelle: 'Capital', brut: sumDebCred(['101', '102', '103', '104'], 'CREDIT'), amort: 0 },
+      { ref: 'CF', section: 'PASSIF', libelle: 'Réserves indisponibles & libres', brut: sumDebCred(['11'], 'CREDIT'), amort: 0 },
+      { ref: 'CH', section: 'PASSIF', libelle: 'Report à nouveau (+ ou -)', brut: sumDebCred(['12'], 'CREDIT'), amort: 0 },
+      { ref: 'CJ', section: 'PASSIF', libelle: 'Résultat net de l’exercice (bénéfice + ou perte -)', brut: resultatNet, amort: 0 },
+      { ref: 'DA', section: 'PASSIF', libelle: 'Emprunts et dettes financières diverses', brut: sumDebCred(['16', '17', '18'], 'CREDIT'), amort: 0 },
+      { ref: 'DJ', section: 'PASSIF', libelle: 'Fournisseurs d’exploitation', brut: sumDebCred(['40'], 'NET_CREDIT'), amort: 0 },
+      { ref: 'DK', section: 'PASSIF', libelle: 'Dettes fiscales et sociales', brut: sumDebCred(['42', '43', '443', '444', '447'], 'NET_CREDIT'), amort: 0 },
+      { ref: 'DQ', section: 'PASSIF', libelle: 'Banques, crédits d’escompte et de trésorerie', brut: sumDebCred(['56', '52', '57'], 'NET_CREDIT'), amort: 0 },
+    ].map((p) => ({ ...p, net: p.brut - p.amort }));
+
+    // Postes détaillés du Compte de Résultat SYSCOHADA (avec distinction EF-063 RP-66 / RP-HAO)
+    const ventesMarchandises = sumDebCred(['701'], 'CREDIT');
+    const achatsMarchandises = sumDebCred(['601'], 'DEBIT');
+    const varStocksMarch = sumDebCred(['6031'], 'DEBIT');
+    const margeCommerciale = ventesMarchandises - achatsMarchandises - varStocksMarch;
+    const chiffreAffaires = caExercice;
+    const chargesPersonnel = sumDebCred(['66'], 'DEBIT');
+    const dotationsAmort = sumDebCred(['681', '691'], 'DEBIT');
+    const autresChargesHao = sumDebCred(['83', '85'], 'DEBIT');
+    const ebe = resultatExploitation + dotationsAmort;
+
+    const postesResultat = [
+      { ref: 'TA', refOfficielle: 'TA', libelle: 'Ventes de marchandises', signe: '+', montant: ventesMarchandises },
+      { ref: 'RA', refOfficielle: 'RA', libelle: 'Achats de marchandises', signe: '-', montant: achatsMarchandises },
+      { ref: 'RB', refOfficielle: 'RB', libelle: 'Variation de stocks de marchandises', signe: '-/+', montant: varStocksMarch },
+      { ref: 'XA', refOfficielle: 'XA', libelle: 'MARGE COMMERCIALE', signe: '=', montant: margeCommerciale, total: true },
+      { ref: 'XB', refOfficielle: 'XB', libelle: 'CHIFFRE D’AFFAIRES (TA + TC + TD)', signe: '=', montant: chiffreAffaires, total: true },
+      { ref: 'RP-66', refOfficielle: 'RP', libelle: 'Charges de personnel (Compte 66)', signe: '-', montant: chargesPersonnel },
+      { ref: 'XD', refOfficielle: 'XD', libelle: 'EXCÉDENT BRUT D’EXPLOITATION (EBE)', signe: '=', montant: ebe, total: true },
+      { ref: 'XE', refOfficielle: 'XE', libelle: 'RÉSULTAT D’EXPLOITATION', signe: '=', montant: resultatExploitation, total: true },
+      { ref: 'XF', refOfficielle: 'XF', libelle: 'RÉSULTAT FINANCIER', signe: '=', montant: resultatFinancier, total: true },
+      { ref: 'XG', refOfficielle: 'XG', libelle: 'RÉSULTAT DES ACTIVITÉS ORDINAIRES', signe: '=', montant: resultatActivitesOrdinaires, total: true },
+      { ref: 'RP-HAO', refOfficielle: 'RP', libelle: 'Autres charges H.A.O. (Comptes 83/85)', signe: '-', montant: autresChargesHao },
+      { ref: 'XH', refOfficielle: 'XH', libelle: 'RÉSULTAT HORS ACTIVITÉS ORDINAIRES (HAO)', signe: '=', montant: resultatHao, total: true },
+      { ref: 'RS', refOfficielle: 'RS', libelle: 'Impôts sur le résultat', signe: '-', montant: impotSurResultat },
+      { ref: 'XI', refOfficielle: 'XI', libelle: 'RÉSULTAT NET DE L’EXERCICE', signe: '=', montant: resultatNet, total: true },
+    ];
+
+    // Calcul TFT méthode indirecte (§4.6)
+    const valeurComptableCessions = sumDebCred(['654'], 'DEBIT');
+    const produitsCessions = sumDebCred(['754'], 'CREDIT');
+    const cafg = ebe - valeurComptableCessions + produitsCessions + produitsFinanciers + produitsHao - chargesFinancieres - chargesHao - impotSurResultat;
+    const varStocks = sumDebCred(['3'], 'DEBIT');
+    const varCreances = sumDebCred(['41', '445', '46'], 'NET_DEBIT');
+    const varDettes = sumDebCred(['40', '42', '43', '444'], 'NET_CREDIT');
+    const varBfr = varStocks + varCreances - varDettes;
+    const fluxOperationnels = cafg - varBfr;
+    const fluxInvestissement = -(sumDebCred(['21', '22', '23', '24', '26', '27'], 'DEBIT') - produitsCessions);
+    const fluxFinancement = sumDebCred(['10', '16', '17', '18'], 'CREDIT');
+    const tresorerieDebut = balance.totaux.soldeInitialDebit - balance.totaux.soldeInitialCredit;
+    const tresorerieFin = tresorerieActif - tresoreriePassif;
+
+    // Notes Annexes structurées (EF-060 / UC-17)
+    const notesAnnexesData = [
+      { numeroNote: 'NOTE_1', libelleNote: 'Dettes garanties par des sûretés réelles & Engagements', contenuJson: { dettesFinancieres, montant: dettesFinancieres } },
+      { numeroNote: 'NOTE_3A', libelleNote: 'Immobilisations brutes et amortissements', contenuJson: { actifImmobiliseBrut: sumDebCred(['21', '22', '23', '24', '26', '27'], 'DEBIT'), amortissements: sumDebCred(['28', '29'], 'CREDIT'), net: actifImmobilise } },
+      { numeroNote: 'NOTE_6', libelleNote: 'Stocks et en-cours', contenuJson: { stocks: sumDebCred(['3'], 'DEBIT') } },
+      { numeroNote: 'NOTE_7', libelleNote: 'Clients et comptes rattachés', contenuJson: { clients: sumDebCred(['41'], 'NET_DEBIT') } },
+      { numeroNote: 'NOTE_17', libelleNote: 'Fournisseurs d’exploitation', contenuJson: { fournisseurs: sumDebCred(['40'], 'NET_CREDIT') } },
+      { numeroNote: 'NOTE_21', libelleNote: 'Chiffre d’affaires et autres produits', contenuJson: { chiffreAffaires, produitsExploitation } },
+      { numeroNote: 'NOTE_27', libelleNote: 'Charges de personnel', contenuJson: { chargesPersonnel } },
+      { numeroNote: 'NOTE_36', libelleNote: 'Table des codes et identification entité', contenuJson: { raisonSociale: tenant?.name || '', ifu: tenant?.taxIdNumber || '', pays: 'BJ', systemeRetenu } },
+    ];
+
+    // Sauvegarder une nouvelle édition dans compta_etat_financier_genere (EF-065 : jamais écrasée)
     const etatGenere = await (this.prisma as any).comptaEtatFinancierGenere.create({
       data: {
         tenantId,
         exerciceId,
-        systemeComptable: options.systemeRetenu || 'SN',
-        typeEdition,
+        systemeComptable: systemeRetenu,
+        typeEdition: typeEditionPrisma,
         totalActif,
         totalPassif,
         generePar: userId,
+        notesAnnexes: {
+          create: notesAnnexesData,
+        },
       },
+      include: { notesAnnexes: true },
     });
+
+    await this.auditService.tracer(tenantId, 'ETATS_FINANCIERS', 'GENERATION_ETATS_FINANCIERS', userId || 'SYSTEM', {
+      entiteType: 'ComptaEtatFinancierGenere',
+      entiteId: etatGenere.id,
+      detailsJson: { systemeRetenu, typeEdition: typeEditionPrisma, totalActif, totalPassif, resultatNet },
+    }).catch(() => {});
 
     return {
       id: etatGenere.id,
       exerciceId,
-      annee: exercice.annee,
-      systemeComptable: options.systemeRetenu || 'SN',
-      typeEdition,
+      annee: exercice.annee ?? (exercice.dateDebut ? new Date(exercice.dateDebut).getFullYear() : new Date().getFullYear()),
+      systemeComptable: systemeRetenu,
+      systemeSuggere,
+      caExercice,
+      seuilSmt,
+      typeEdition: typeEditionPrisma,
       genereLe: etatGenere.genereLe,
+      entite: {
+        nom: tenant?.name || 'Entreprise',
+        ifu: tenant?.taxIdNumber || tenant?.registrationNumber || '',
+        rccm: tenant?.registrationNumber || '',
+      },
+      modeleOfficielConfigure: Boolean(templateBilan),
       bilan: {
         actif: {
           actifImmobilise,
@@ -183,6 +333,7 @@ export class EtatsFinanciersService {
         equilibre: bilanEquilibre,
         ecart: Math.abs(totalActif - totalPassif),
       },
+      postesBilan,
       compteResultat: {
         produitsExploitation,
         chargesExploitation,
@@ -197,12 +348,37 @@ export class EtatsFinanciersService {
         impotSurResultat,
         resultatNet,
       },
+      postesResultat,
       fluxTresorerie: {
-        tresorerieNetteDebut: tresorerieActif - tresoreriePassif,
-        variationTresorerie: resultatNet,
-        tresorerieNetteFin: tresorerieActif - tresoreriePassif + resultatNet,
+        cafg,
+        variationBfr: varBfr,
+        fluxOperationnels,
+        fluxInvestissement,
+        fluxFinancement,
+        tresorerieNetteDebut: tresorerieDebut,
+        variationTresorerie: tresorerieFin - tresorerieDebut,
+        tresorerieNetteFin: tresorerieFin,
       },
+      notesAnnexes: etatGenere.notesAnnexes,
     };
+  }
+
+  async getHistoriqueEtatsFinanciers(tenantId: string, exerciceId?: string) {
+    return (this.prisma as any).comptaEtatFinancierGenere.findMany({
+      where: { tenantId, ...(exerciceId ? { exerciceId } : {}) },
+      include: { exercice: true, notesAnnexes: true },
+      orderBy: { genereLe: 'desc' },
+    });
+  }
+
+  async listModelesOfficiels(paysCode = 'BJ') {
+    const pays = await (this.prisma as any).comptaPays.findUnique({ where: { codeIso: paysCode } });
+    if (!pays) return [];
+    return (this.prisma as any).comptaFinancialStatementTemplate.findMany({
+      where: { paysId: pays.id },
+      include: { lignes: { orderBy: { ordreAffichage: 'asc' } } },
+      orderBy: { dateDebutValidite: 'desc' },
+    });
   }
 
   /**
@@ -224,16 +400,47 @@ export class EtatsFinanciersService {
       );
     }
 
-    // Récupérer le solde du compte 131 (Bénéfice) ou 139 (Perte)
-    const soldeResultat = await (this.prisma as any).comptaSoldePeriodique.findFirst({
-      where: {
-        tenantId,
-        compte: { numero: { in: ['131', '139', '13'] } },
-      },
-      orderBy: { recalculeLe: 'desc' },
-    });
+    // Récupérer le résultat net de l'exercice clôturé (ou le calculer depuis le solde périodique / écritures validées)
+    let resultatNet =
+      exercice.resultatNet !== null && exercice.resultatNet !== undefined
+        ? Number(exercice.resultatNet)
+        : null;
 
-    const resultatNet = soldeResultat ? Number(soldeResultat.soldeCumule) : 0;
+    if (resultatNet === null) {
+      const soldeResultat = await (this.prisma as any).comptaSoldePeriodique.findFirst({
+        where: {
+          tenantId,
+          periode: { exerciceId },
+          compte: { numeroCompte: { in: ['131', '139', '13'] } },
+        },
+        orderBy: { recalculeLe: 'desc' },
+      });
+
+      if (soldeResultat) {
+        resultatNet = Number(soldeResultat.soldeCumule);
+      } else {
+        const lignes = await (this.prisma as any).comptaEcritureLigne.findMany({
+          where: {
+            ecriture: {
+              tenantId,
+              exerciceId,
+              statut: 'VALIDEE',
+            },
+          },
+          include: { compte: { select: { classe: true } } },
+        });
+        let totalCharges = 0;
+        let totalProduits = 0;
+        for (const l of lignes) {
+          if (l.compte?.classe === 6) {
+            totalCharges += Number(l.montantDebit || 0) - Number(l.montantCredit || 0);
+          } else if (l.compte?.classe === 7) {
+            totalProduits += Number(l.montantCredit || 0) - Number(l.montantDebit || 0);
+          }
+        }
+        resultatNet = totalProduits - totalCharges;
+      }
+    }
 
     // Tracer la lecture externe (EF-057)
     await (this.prisma as any).comptaLectureResultatExterne.create({

@@ -39,7 +39,7 @@ export class EtatsFinanciersController {
     dto: {
       exerciceId: string;
       systemeRetenu?: 'SN' | 'SMT';
-      typeEdition?: 'PROVISOIRE' | 'DEFINITIF';
+      typeEdition?: 'PROVISOIRE' | 'DEFINITIF' | 'DEFINITIVE';
     },
   ) {
     const tenantId = req.user?.tenantId || req.tenantId;
@@ -49,10 +49,26 @@ export class EtatsFinanciersController {
       dto.exerciceId,
       {
         systemeRetenu: dto.systemeRetenu,
-        typeEdition: dto.typeEdition,
+        typeEdition: dto.typeEdition as any,
       },
       userId,
     );
+  }
+
+  @Get('historique')
+  @Permissions('compta.etats.read')
+  async getHistoriqueEtats(
+    @Request() req: any,
+    @Query('exerciceId') exerciceId?: string,
+  ) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    return this.etatsFinanciersService.getHistoriqueEtatsFinanciers(tenantId, exerciceId);
+  }
+
+  @Get('modeles')
+  @Permissions('compta.etats.read')
+  async listModelesOfficiels(@Query('paysCode') paysCode?: string) {
+    return this.etatsFinanciersService.listModelesOfficiels(paysCode || 'BJ');
   }
 
   // -------------------------------------------------------------------------

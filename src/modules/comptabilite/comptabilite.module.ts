@@ -18,6 +18,8 @@ import { RestitutionsController } from './restitutions/restitutions.controller';
 import { RestitutionsService } from './restitutions/restitutions.service';
 import { ValidationController } from './validation/validation.controller';
 import { ValidationService } from './validation/validation.service';
+import { MigrationController } from './migration/migration.controller';
+import { MigrationService } from './migration/migration.service';
 
 import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integration-event.handler';
 
@@ -32,6 +34,7 @@ import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integratio
     LettrageRapprochementController,
     MoteurReglesController,
     EtatsFinanciersController,
+    MigrationController,
   ],
   providers: [
     PlanComptableService,
@@ -45,6 +48,7 @@ import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integratio
     EtatsFinanciersService,
     FecService,
     AuditService,
+    MigrationService,
   ],
   exports: [
     PlanComptableService,
@@ -58,6 +62,7 @@ import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integratio
     EtatsFinanciersService,
     FecService,
     AuditService,
+    MigrationService,
   ],
 })
 export class ComptabiliteModule {}

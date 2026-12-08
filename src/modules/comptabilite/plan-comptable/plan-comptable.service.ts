@@ -1,10 +1,12 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
+import { AuditService } from '../etats-financiers/audit.service';
 import {
   CreateCompteAuxiliaireDto,
   CreateCompteDto,
@@ -14,7 +16,10 @@ import {
 
 @Injectable()
 export class PlanComptableService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
 
   // ---------------- RÉFÉRENTIEL MODÈLE SYSCOHADA ----------------
 
@@ -44,6 +49,7 @@ export class PlanComptableService {
   // ---------------- PLAN COMPTABLE DU TENANT ----------------
 
   async listComptes(tenantId: string, classe?: number, statut?: string, search?: string) {
+    if (!tenantId) return [];
     const comptes = await (this.prisma as any).comptaCompte.findMany({
       where: {
         tenantId,
@@ -129,6 +135,12 @@ export class PlanComptableService {
       throw new BadRequestException('Le numéro de compte doit comporter au moins 2 caractères.');
     }
 
+    if (numeroCompte.length > 13) {
+      throw new BadRequestException(
+        'Le numéro de compte ne peut pas dépasser 13 caractères (norme SYSCOHADA / SYSCOHADA révisé).',
+      );
+    }
+
     // EF-002: Seule la classe 4 peut avoir des caractères alphanumériques
     if (classe !== 4 && !/^\d+$/.test(numeroCompte)) {
       throw new BadRequestException(
@@ -193,6 +205,13 @@ export class PlanComptableService {
     const compte = await this.getCompteById(tenantId, id);
     const libelle = dto.libelle || dto.intitule;
 
+    // EF-001: Le libellé d'un compte officiel du référentiel SYSCOHADA est figé
+    if (compte.modeleId && libelle && libelle !== compte.libelle) {
+      throw new ForbiddenException(
+        'Règle EF-001 : Le libellé d’un compte issu du référentiel SYSCOHADA officiel ne peut pas être modifié.',
+      );
+    }
+
     // EF-004: Un compte mouvementé ne peut pas être désactivé, seulement archivé
     if (dto.statut === 'DESACTIVE' && compte.mouvemente) {
       throw new BadRequestException(
@@ -200,7 +219,7 @@ export class PlanComptableService {
       );
     }
 
-    return (this.prisma as any).comptaCompte.update({
+    const updated = await (this.prisma as any).comptaCompte.update({
       where: { id },
       data: {
         ...(libelle ? { libelle } : {}),
@@ -208,6 +227,12 @@ export class PlanComptableService {
         modifiePar: userId,
       },
     });
+    await this.auditService.tracer(tenantId, 'PLAN_COMPTABLE', 'MODIFICATION_COMPTE', userId || 'SYSTEM', {
+      entiteType: 'ComptaCompte',
+      entiteId: id,
+      detailsJson: { numeroCompte: compte.numeroCompte, statut: updated.statut },
+    }).catch(() => {});
+    return updated;
   }
 
   async toggleActif(tenantId: string, id: string, userId: string) {
@@ -295,6 +320,10 @@ export class PlanComptableService {
       throw new BadRequestException('Le code et l’intitulé du compte auxiliaire sont requis.');
     }
 
+    if (numeroAux.length > 13) {
+      throw new BadRequestException('Le code du compte auxiliaire ne peut pas dépasser 13 caractères.');
+    }
+
     const existant = await (this.prisma as any).comptaCompteAuxiliaire.findUnique({
       where: {
         tenantId_numeroAuxiliaire: {
@@ -335,6 +364,10 @@ export class PlanComptableService {
   // ---------------- IMPORT EN MASSE DU PLAN COMPTABLE (EXCEL / CSV) ----------------
 
   async importPlanComptable(tenantId: string, dto: ImportPlanComptableDto, userId: string) {
+    if (!tenantId) {
+      throw new BadRequestException('Tenant introuvable pour cette session.');
+    }
+
     if (!dto.comptes || !Array.isArray(dto.comptes) || dto.comptes.length === 0) {
       throw new BadRequestException('Aucune ligne de compte fournie pour l’importation.');
     }
@@ -358,12 +391,41 @@ export class PlanComptableService {
       comptesExistants.map((c: any) => [c.numeroCompte, c]),
     );
 
+    const toCreateMap = new Map<
+      string,
+      {
+        ligne: number;
+        data: {
+          tenantId: string;
+          numeroCompte: string;
+          libelle: string;
+          classe: number;
+          statut: string;
+          mouvemente: boolean;
+          creePar: string;
+        };
+      }
+    >();
+
+    const toUpdateMap = new Map<
+      string,
+      {
+        ligne: number;
+        id: string;
+        numeroCompte: string;
+        libelle: string;
+        statut: string;
+      }
+    >();
+
     for (let i = 0; i < dto.comptes.length; i++) {
       const ligneIndex = i + 1;
       const raw = dto.comptes[i];
-      const rawNumero = (raw.numeroCompte || raw.numero || '').toString().trim();
-      const numeroCompte = rawNumero.replace(/[\s.-]/g, '');
-      const libelle = (raw.libelle || raw.intitule || '').toString().trim();
+      let rawNumero = (raw.numeroCompte || raw.numero || '').toString().trim();
+      // Supprimer un suffixe décimal accidentel généré par Excel (ex: 4111.0 ou 4111.00)
+      rawNumero = rawNumero.replace(/\.0+$/, '');
+      const numeroCompte = rawNumero.replace(/[\s.-]/g, '').toUpperCase();
+      let libelle = (raw.libelle || raw.intitule || '').toString().trim();
 
       if (!numeroCompte) {
         erreurs.push({ ligne: ligneIndex, numero: '', message: 'Numéro de compte manquant ou vide.' });
@@ -375,8 +437,23 @@ export class PlanComptableService {
         continue;
       }
 
+      if (numeroCompte.length > 13) {
+        erreurs.push({
+          ligne: ligneIndex,
+          numero: numeroCompte,
+          message: `Le numéro de compte « ${numeroCompte} » est trop long (${numeroCompte.length} caractères, max. 13 autorisés selon les normes SYSCOHADA).`,
+        });
+        continue;
+      }
+
       const premierCaractere = parseInt(numeroCompte.charAt(0), 10);
-      const classe = raw.classe || (!isNaN(premierCaractere) && premierCaractere >= 1 && premierCaractere <= 9 ? premierCaractere : 1);
+      const classeCandidate = Number(raw.classe);
+      const classe =
+        Number.isInteger(classeCandidate) && classeCandidate >= 1 && classeCandidate <= 9
+          ? classeCandidate
+          : !isNaN(premierCaractere) && premierCaractere >= 1 && premierCaractere <= 9
+            ? premierCaractere
+            : 1;
 
       // Règle EF-002 AUDCIF : Seule la classe 4 peut comporter des caractères alphanumériques
       if (classe !== 4 && !/^\d+$/.test(numeroCompte)) {
@@ -393,26 +470,36 @@ export class PlanComptableService {
         continue;
       }
 
+      if (libelle.length > 255) {
+        libelle = libelle.substring(0, 255);
+      }
+
       const statut = raw.actif === false ? 'DESACTIVE' : 'ACTIF';
       const existant = mapExistants.get(numeroCompte);
+      const pendingCreate = toCreateMap.get(numeroCompte);
 
       if (existant) {
         if (ecraser) {
-          await (this.prisma as any).comptaCompte.update({
-            where: { id: existant.id },
-            data: {
-              libelle,
-              statut: existant.mouvemente && statut === 'DESACTIVE' ? existant.statut : statut,
-              modifiePar: userId,
-            },
+          toUpdateMap.set(numeroCompte, {
+            ligne: ligneIndex,
+            id: existant.id,
+            numeroCompte,
+            libelle,
+            statut: existant.mouvemente && statut === 'DESACTIVE' ? existant.statut : statut,
           });
-          mapExistants.set(numeroCompte, { ...existant, libelle, statut });
-          nbMisAJour++;
+        } else {
+          nbIgnores++;
+        }
+      } else if (pendingCreate) {
+        if (ecraser) {
+          pendingCreate.data.libelle = libelle;
+          pendingCreate.data.statut = statut;
         } else {
           nbIgnores++;
         }
       } else {
-        const nouveau = await (this.prisma as any).comptaCompte.create({
+        toCreateMap.set(numeroCompte, {
+          ligne: ligneIndex,
           data: {
             tenantId,
             numeroCompte,
@@ -423,10 +510,72 @@ export class PlanComptableService {
             creePar: userId,
           },
         });
-        mapExistants.set(numeroCompte, nouveau);
-        nbCrees++;
       }
     }
+
+    const toCreate = Array.from(toCreateMap.values());
+    const CREATE_BATCH_SIZE = 500;
+    for (let i = 0; i < toCreate.length; i += CREATE_BATCH_SIZE) {
+      const batch = toCreate.slice(i, i + CREATE_BATCH_SIZE);
+      try {
+        const res = await (this.prisma as any).comptaCompte.createMany({
+          data: batch.map((b) => b.data),
+          skipDuplicates: true,
+        });
+        nbCrees += typeof res?.count === 'number' ? res.count : batch.length;
+      } catch {
+        for (const item of batch) {
+          try {
+            await (this.prisma as any).comptaCompte.create({ data: item.data });
+            nbCrees++;
+          } catch (err: any) {
+            erreurs.push({
+              ligne: item.ligne,
+              numero: item.data.numeroCompte,
+              message:
+                err?.code === 'P2000' || err?.message?.includes('too long')
+                  ? 'Longueur de champ dépassée pour ce compte en base de données.'
+                  : (err?.message || 'Erreur lors de l’enregistrement du compte.'),
+            });
+          }
+        }
+      }
+    }
+
+    const toUpdate = Array.from(toUpdateMap.values());
+    const UPDATE_CONCURRENCY = 20;
+    for (let i = 0; i < toUpdate.length; i += UPDATE_CONCURRENCY) {
+      const batch = toUpdate.slice(i, i + UPDATE_CONCURRENCY);
+      await Promise.all(
+        batch.map(async (item) => {
+          try {
+            await (this.prisma as any).comptaCompte.update({
+              where: { id: item.id },
+              data: {
+                libelle: item.libelle,
+                statut: item.statut,
+                modifiePar: userId,
+              },
+            });
+            nbMisAJour++;
+          } catch (err: any) {
+            erreurs.push({
+              ligne: item.ligne,
+              numero: item.numeroCompte,
+              message:
+                err?.code === 'P2000' || err?.message?.includes('too long')
+                  ? 'Longueur de champ dépassée pour ce compte en base de données.'
+                  : (err?.message || 'Erreur lors de la mise à jour du compte.'),
+            });
+          }
+        }),
+      );
+    }
+
+    await this.auditService.tracer(tenantId, 'PLAN_COMPTABLE', 'IMPORT_PLAN_COMPTABLE', userId || 'SYSTEM', {
+      entiteType: 'ComptaCompte',
+      detailsJson: { crees: nbCrees, misAJour: nbMisAJour, ignores: nbIgnores, erreurs: erreurs.length },
+    }).catch(() => {});
 
     return {
       success: true,

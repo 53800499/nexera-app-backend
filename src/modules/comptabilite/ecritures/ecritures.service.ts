@@ -5,11 +5,132 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
-import { CreateEcritureDto } from '../dto/compta.dto';
+import { AuditService } from '../etats-financiers/audit.service';
+import { CreateEcritureDto, CreateModeleSaisieDto, UtiliserModeleSaisieDto, ContrepasserEcritureDto } from '../dto/compta.dto';
 
 @Injectable()
 export class EcrituresService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
+
+  private sanitizeReadableLibelle(text?: string | null): string {
+    if (!text) return '';
+    const eventMap: Record<string, string> = {
+      'payment.recorded': 'Encaissement règlement client',
+      'payment.received': 'Encaissement règlement client',
+      'payment.cancelled': 'Annulation règlement client',
+      'invoice.issued': 'Facture client émise',
+      'credit_note.issued': 'Avoir client émis',
+      'invoice.cancelled': 'Annulation facture client',
+      'payroll.cycle.validated': 'Validation cycle de paie',
+      'rh.payroll.cycle_validated': 'Validation cycle de paie',
+      'expense_report.approved': 'Note de frais approuvée',
+      'ndf.report_approved': 'Note de frais approuvée',
+      'ndf.expense_approved': 'Note de frais approuvée',
+      'stock.inventory_closed': 'Clôture inventaire stock',
+      'stock.valuation_updated': 'Valorisation des stocks',
+      'stock.valuation_computed': 'Valorisation des stocks',
+      'fiscalite.tva.liquidee': 'Liquidation de la TVA',
+      'fiscalite.tva.payee': 'Règlement de la TVA',
+      'fiscalite.is.valide': 'Validation impôt sur les sociétés',
+      'fiscalite.is.acompte_paye': 'Acompte impôt sur les sociétés',
+    };
+
+    let out = String(text).trim();
+    for (const [rawEvt, label] of Object.entries(eventMap)) {
+      const re = new RegExp(`\\b${rawEvt.replace('.', '\\.')}\\b`, 'gi');
+      out = out.replace(re, label);
+    }
+    out = out.replace(
+      /\s*[-—]?\s*([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,
+      (_, shortHex) => ` (réf. ${shortHex.toUpperCase()})`,
+    );
+    return out.replace(/\s+/g, ' ').trim();
+  }
+
+  private async enrichContrepassationMeta(tenantId: string, list: any[]) {
+    if (!list || list.length === 0) return list;
+
+    const extournes = await (this.prisma as any).comptaEcriture.findMany({
+      where: {
+        tenantId,
+        OR: [
+          { refPiece: { startsWith: 'EXT-' } },
+          { libelle: { startsWith: 'Contre-passation', mode: 'insensitive' } },
+          { libelle: { startsWith: 'Extourne', mode: 'insensitive' } },
+        ],
+      },
+      select: {
+        id: true,
+        numEcriture: true,
+        refPiece: true,
+        libelle: true,
+        statut: true,
+      },
+    });
+
+    const auditContres = await (this.prisma as any).comptaJournalAudit
+      .findMany({
+        where: { tenantId, action: 'CONTREPASSATION_ECRITURE' },
+        select: { entiteId: true, detailsJson: true },
+      })
+      .catch(() => []);
+
+    const origToExt = new Map<string, any>();
+    const origNumToExt = new Map<string, any>();
+
+    for (const ext of extournes) {
+      if (ext.statut === 'REJETEE' || ext.statut === 'ANNULEE') continue;
+      if (ext.refPiece && ext.refPiece.startsWith('EXT-')) {
+        const origRef = ext.refPiece.slice(4).trim();
+        if (origRef) origNumToExt.set(origRef, ext);
+      }
+    }
+
+    for (const a of auditContres) {
+      const origId = a.detailsJson?.ecritureOrigineId;
+      const ext = extournes.find((ex: any) => ex.id === a.entiteId);
+      if (origId && ext && ext.statut !== 'REJETEE' && ext.statut !== 'ANNULEE') {
+        origToExt.set(origId, ext);
+      }
+    }
+
+    return list.map((e) => {
+      const isExtourne = Boolean(
+        e.refPiece?.startsWith('EXT-') ||
+          /^(Contre-passation|Extourne)\b/i.test(e.libelle || ''),
+      );
+      const ext = origToExt.get(e.id) || (e.numEcriture ? origNumToExt.get(e.numEcriture) : undefined);
+      const estContrePassee = Boolean(ext && ext.statut === 'VALIDEE');
+      const contrepassationEnCours = Boolean(
+        ext && (ext.statut === 'BROUILLON' || ext.statut === 'EN_ATTENTE_VALIDATION'),
+      );
+      const extourneDeNum = isExtourne && e.refPiece?.startsWith('EXT-')
+        ? e.refPiece.slice(4)
+        : null;
+
+      let statutMetier: string = e.statut;
+      if (estContrePassee) {
+        statutMetier = 'CONTRE_PASSEE';
+      } else if (contrepassationEnCours) {
+        statutMetier = 'CONTREPASSATION_EN_COURS';
+      } else if (isExtourne) {
+        statutMetier = `EXTOURNE_${e.statut}`;
+      }
+
+      return {
+        ...e,
+        estExtourne: isExtourne,
+        estContrePassee,
+        contrepassationEnCours,
+        extourneParNum: ext?.numEcriture || (ext ? 'En attente de numéro' : null),
+        extourneDeNum,
+        statutMetier,
+      };
+    });
+  }
 
   async listEcritures(
     tenantId: string,
@@ -23,13 +144,17 @@ export class EcrituresService {
       dateFin?: string;
     },
   ) {
-    return (this.prisma as any).comptaEcriture.findMany({
+    if (!tenantId) return [];
+    const isSpecialFilter =
+      filters.statut === 'CONTRE_PASSEE' || filters.statut === 'EXTOURNE';
+
+    const list = await (this.prisma as any).comptaEcriture.findMany({
       where: {
         tenantId,
         ...(filters.journalId ? { journalId: filters.journalId } : {}),
         ...(filters.exerciceId ? { exerciceId: filters.exerciceId } : {}),
         ...(filters.periodeId ? { periodeId: filters.periodeId } : {}),
-        ...(filters.statut ? { statut: filters.statut } : {}),
+        ...(filters.statut && !isSpecialFilter ? { statut: filters.statut } : {}),
         ...(filters.dateDebut || filters.dateFin
           ? {
               dateEcriture: {
@@ -62,6 +187,15 @@ export class EcrituresService {
       },
       orderBy: [{ dateEcriture: 'desc' }, { creeLe: 'desc' }],
     });
+
+    const enriched = await this.enrichContrepassationMeta(tenantId, list);
+    if (filters.statut === 'CONTRE_PASSEE') {
+      return enriched.filter((e) => e.estContrePassee || e.contrepassationEnCours);
+    }
+    if (filters.statut === 'EXTOURNE') {
+      return enriched.filter((e) => e.estExtourne);
+    }
+    return enriched;
   }
 
   async getEcritureById(tenantId: string, id: string) {
@@ -88,7 +222,8 @@ export class EcrituresService {
       throw new NotFoundException('Écriture comptable introuvable.');
     }
 
-    return ecriture;
+    const [enriched] = await this.enrichContrepassationMeta(tenantId, [ecriture]);
+    return enriched;
   }
 
   async createEcriture(tenantId: string, dto: CreateEcritureDto, userId: string) {
@@ -182,7 +317,7 @@ export class EcrituresService {
     const refPiece = dto.refPiece ?? dto.pieceRef ?? null;
     const auteurId = userId || 'SYSTEM';
 
-    return (this.prisma as any).comptaEcriture.create({
+    const created = await (this.prisma as any).comptaEcriture.create({
       data: {
         tenantId,
         exerciceId: exercice.id,
@@ -216,6 +351,14 @@ export class EcrituresService {
         journal: true,
       },
     });
+
+    await this.auditService.tracer(tenantId, 'ECRITURES', 'CREATION_ECRITURE', auteurId, {
+      entiteType: 'ComptaEcriture',
+      entiteId: created.id,
+      detailsJson: { libelle: dto.libelle, statut: statutInitial, nbLignes: lignesValides.length },
+    }).catch(() => {});
+
+    return created;
   }
 
   async updateEcriture(tenantId: string, id: string, dto: Partial<CreateEcritureDto>, userId: string) {
@@ -288,7 +431,7 @@ export class EcrituresService {
     });
   }
 
-  async deleteEcriture(tenantId: string, id: string) {
+  async deleteEcriture(tenantId: string, id: string, userId?: string) {
     const ecriture = await this.getEcritureById(tenantId, id);
 
     if (ecriture.statut === 'VALIDEE') {
@@ -300,6 +443,12 @@ export class EcrituresService {
     await (this.prisma as any).comptaEcriture.delete({
       where: { id },
     });
+
+    await this.auditService.tracer(tenantId, 'ECRITURES', 'SUPPRESSION_BROUILLON', userId || 'USER', {
+      entiteType: 'ComptaEcriture',
+      entiteId: id,
+      detailsJson: { libelle: ecriture.libelle },
+    }).catch(() => {});
 
     return { success: true, message: 'Écriture supprimée avec succès.' };
   }
@@ -321,6 +470,207 @@ export class EcrituresService {
         lignes: { include: { compte: true, compteAuxiliaire: true } },
       },
     });
+  }
+
+  // ---------------- CONTRE-PASSATION / EXTOURNE (EF-015) ----------------
+
+  async contrepasserEcriture(
+    tenantId: string,
+    id: string,
+    dto: ContrepasserEcritureDto,
+    userId: string,
+  ) {
+    const ecriture = await this.getEcritureById(tenantId, id);
+
+    if (ecriture.statut !== 'VALIDEE') {
+      throw new BadRequestException(
+        'Seule une écriture VALIDEE peut faire l’objet d’une contre-passation (extourne).',
+      );
+    }
+
+    if (ecriture.estContrePassee || ecriture.contrepassationEnCours) {
+      throw new BadRequestException(
+        'Cette écriture a déjà fait l’objet d’une contre-passation.',
+      );
+    }
+
+    const refSource = ecriture.numEcriture || ecriture.refPiece || ecriture.id.slice(0, 8);
+    const refExtourne = `EXT-${refSource}`.slice(0, 50);
+    const dateStr = dto.dateContrepassation || new Date().toISOString().substring(0, 10);
+    const numAffiche = ecriture.numEcriture || refSource;
+    const libellePropre = this.sanitizeReadableLibelle(dto.motif || ecriture.libelle);
+
+    const lignesInversees = (ecriture.lignes || []).map((l: any, idx: number) => {
+      const lignePropre = this.sanitizeReadableLibelle(l.libelleLigne || ecriture.libelle);
+      return {
+        ordre: idx + 1,
+        compteId: l.compteId,
+        compteAuxiliaireId: l.compteAuxiliaireId || undefined,
+        libelleLigne: `Contre-passation ${numAffiche} — ${lignePropre}`.slice(0, 255),
+        montantDebit: Number(l.montantCredit || 0),
+        montantCredit: Number(l.montantDebit || 0),
+        codeDevise: l.codeDevise || 'XOF',
+        sectionAnalytiqueId: l.sectionAnalytiqueId || undefined,
+      };
+    });
+
+    const extourne = await this.createEcriture(
+      tenantId,
+      {
+        journalId: ecriture.journalId,
+        dateEcriture: dateStr,
+        refPiece: refExtourne,
+        datePiece: dateStr,
+        libelle: `Contre-passation ${numAffiche} — ${libellePropre}`.slice(0, 255),
+        origine: 'MANUELLE',
+        soumettreValidation: true,
+        lignes: lignesInversees,
+      },
+      userId,
+    );
+
+    await this.auditService.tracer(tenantId, 'ECRITURES', 'CONTREPASSATION_ECRITURE', userId || 'SYSTEM', {
+      entiteType: 'ComptaEcriture',
+      entiteId: extourne.id,
+      detailsJson: { ecritureOrigineId: id, numOrigine: ecriture.numEcriture, motif: dto.motif },
+    }).catch(() => {});
+
+    return extourne;
+  }
+
+  // ---------------- MODÈLES DE SAISIE (UC-05) ----------------
+
+  async listModelesSaisie(tenantId: string) {
+    return (this.prisma as any).comptaModeleSaisie.findMany({
+      where: { tenantId, actif: true },
+      include: {
+        journalDefaut: true,
+        lignes: {
+          include: { compte: true },
+          orderBy: { ordre: 'asc' },
+        },
+      },
+      orderBy: { libelle: 'asc' },
+    });
+  }
+
+  async createModeleSaisie(tenantId: string, dto: CreateModeleSaisieDto, userId: string) {
+    if (!dto.lignes || dto.lignes.length < 2) {
+      throw new BadRequestException('Un modèle de saisie doit comporter au moins 2 lignes.');
+    }
+
+    // EF-018 : vérifier l'équilibre si toutes les lignes sont à montant fixe
+    const hasVariable = dto.lignes.some((l) => l.montantVariable || !l.montantFixe);
+    if (!hasVariable) {
+      const totD = dto.lignes
+        .filter((l) => l.sens === 'D')
+        .reduce((s, l) => s + Number(l.montantFixe || 0), 0);
+      const totC = dto.lignes
+        .filter((l) => l.sens === 'C')
+        .reduce((s, l) => s + Number(l.montantFixe || 0), 0);
+      if (Math.abs(totD - totC) > 0.01) {
+        throw new BadRequestException(
+          `Règle EF-018 : Le modèle à montants fixes est déséquilibré (Débit=${totD}, Crédit=${totC}).`,
+        );
+      }
+    }
+
+    const created = await (this.prisma as any).comptaModeleSaisie.create({
+      data: {
+        tenantId,
+        libelle: dto.libelle,
+        journalDefautId: dto.journalDefautId || null,
+        periodicite: dto.periodicite || 'AUCUNE',
+        actif: true,
+        creePar: userId,
+        lignes: {
+          create: dto.lignes.map((l, idx) => ({
+            ordre: l.ordre || idx + 1,
+            compteId: l.compteId,
+            libelleType: l.libelleType || dto.libelle,
+            sens: l.sens,
+            montantFixe: l.montantFixe ?? null,
+            montantVariable: Boolean(l.montantVariable),
+          })),
+        },
+      },
+      include: {
+        journalDefaut: true,
+        lignes: { include: { compte: true }, orderBy: { ordre: 'asc' } },
+      },
+    });
+
+    await this.auditService.tracer(tenantId, 'ECRITURES', 'CREATION_MODELE_SAISIE', userId || 'SYSTEM', {
+      entiteType: 'ComptaModeleSaisie',
+      entiteId: created.id,
+      detailsJson: { libelle: dto.libelle },
+    }).catch(() => {});
+
+    return created;
+  }
+
+  async deleteModeleSaisie(tenantId: string, id: string) {
+    const modele = await (this.prisma as any).comptaModeleSaisie.findFirst({
+      where: { id, tenantId },
+    });
+    if (!modele) {
+      throw new NotFoundException('Modèle de saisie introuvable.');
+    }
+    await (this.prisma as any).comptaModeleSaisie.delete({ where: { id } });
+    return { success: true };
+  }
+
+  async genererDepuisModele(
+    tenantId: string,
+    modeleId: string,
+    dto: UtiliserModeleSaisieDto,
+    userId: string,
+  ) {
+    const modele = await (this.prisma as any).comptaModeleSaisie.findFirst({
+      where: { id: modeleId, tenantId, actif: true },
+      include: { lignes: { orderBy: { ordre: 'asc' } } },
+    });
+    if (!modele) {
+      throw new NotFoundException('Modèle de saisie introuvable.');
+    }
+
+    const journalId = dto.journalId || modele.journalDefautId;
+    if (!journalId) {
+      throw new BadRequestException('Aucun journal cible défini pour ce modèle.');
+    }
+
+    const montantsMap = new Map<number, { montant: number; libelleLigne?: string }>();
+    for (const m of dto.montants || []) {
+      montantsMap.set(m.ordre, m);
+    }
+
+    const lignesDto = modele.lignes.map((l: any) => {
+      const custom = montantsMap.get(l.ordre);
+      const montant = custom?.montant ?? Number(l.montantFixe || 0);
+      return {
+        ordre: l.ordre,
+        compteId: l.compteId,
+        libelleLigne: custom?.libelleLigne || l.libelleType || dto.libelle || modele.libelle,
+        montantDebit: l.sens === 'D' ? montant : 0,
+        montantCredit: l.sens === 'C' ? montant : 0,
+      };
+    });
+
+    // EF-017 : Une écriture générée depuis un modèle naît toujours en BROUILLON
+    return this.createEcriture(
+      tenantId,
+      {
+        journalId,
+        dateEcriture: dto.dateEcriture,
+        refPiece: dto.refPiece,
+        datePiece: dto.dateEcriture,
+        libelle: dto.libelle || modele.libelle,
+        origine: 'MODELE',
+        soumettreValidation: false,
+        lignes: lignesDto,
+      },
+      userId,
+    );
   }
 }
 

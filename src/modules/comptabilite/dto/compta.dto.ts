@@ -482,3 +482,109 @@ export class GenerateEtatFinancierDto {
   @IsIn(['PROVISOIRE', 'DEFINITIVE'])
   typeEdition?: 'PROVISOIRE' | 'DEFINITIVE';
 }
+
+export class UpdateJournalDto {
+  @ApiPropertyOptional({ example: 'Journal Banque BOA' })
+  @IsOptional()
+  @IsString()
+  libelle?: string;
+
+  @ApiPropertyOptional({ description: 'Compte de trésorerie de classe 5 rattaché' })
+  @IsOptional()
+  @IsString()
+  compteTresorerieId?: string;
+
+  @ApiPropertyOptional({ description: 'Module amont par défaut (M1, M2, M4, M5)' })
+  @IsOptional()
+  @IsString()
+  moduleSourceDefaut?: string;
+}
+
+export class CreateModeleSaisieLigneDto {
+  @ApiProperty({ example: 1 })
+  @IsInt()
+  ordre: number;
+
+  @ApiProperty({ description: 'ID du compte comptable' })
+  @IsString()
+  compteId: string;
+
+  @ApiPropertyOptional({ example: 'Loyer mensuel bureau' })
+  @IsOptional()
+  @IsString()
+  libelleType?: string;
+
+  @ApiProperty({ example: 'D', enum: ['D', 'C'] })
+  @IsIn(['D', 'C'])
+  sens: 'D' | 'C';
+
+  @ApiPropertyOptional({ example: 250000 })
+  @IsOptional()
+  @IsNumber()
+  montantFixe?: number;
+
+  @ApiPropertyOptional({ example: false })
+  @IsOptional()
+  @IsBoolean()
+  montantVariable?: boolean;
+}
+
+export class CreateModeleSaisieDto {
+  @ApiProperty({ example: 'Loyer mensuel siège' })
+  @IsString()
+  libelle: string;
+
+  @ApiPropertyOptional({ description: 'ID du journal par défaut' })
+  @IsOptional()
+  @IsString()
+  journalDefautId?: string;
+
+  @ApiPropertyOptional({ example: 'AUCUNE', enum: ['AUCUNE', 'MENSUELLE', 'TRIMESTRIELLE'] })
+  @IsOptional()
+  @IsIn(['AUCUNE', 'MENSUELLE', 'TRIMESTRIELLE'])
+  periodicite?: 'AUCUNE' | 'MENSUELLE' | 'TRIMESTRIELLE';
+
+  @ApiProperty({ type: [CreateModeleSaisieLigneDto] })
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => CreateModeleSaisieLigneDto)
+  lignes: CreateModeleSaisieLigneDto[];
+}
+
+export class UtiliserModeleSaisieDto {
+  @ApiPropertyOptional({ description: 'ID du journal cible (sinon journal défaut du modèle)' })
+  @IsOptional()
+  @IsString()
+  journalId?: string;
+
+  @ApiProperty({ example: '2026-03-31' })
+  @IsDateString()
+  dateEcriture: string;
+
+  @ApiPropertyOptional({ example: 'LOY-2026-03' })
+  @IsOptional()
+  @IsString()
+  refPiece?: string;
+
+  @ApiPropertyOptional({ example: 'Loyer Mars 2026' })
+  @IsOptional()
+  @IsString()
+  libelle?: string;
+
+  @ApiPropertyOptional({ description: 'Montants renseignés pour les lignes variables (indexés par ordre ou compteId)' })
+  @IsOptional()
+  @IsArray()
+  montants?: Array<{ ordre: number; montant: number; libelleLigne?: string }>;
+}
+
+export class ContrepasserEcritureDto {
+  @ApiPropertyOptional({ example: '2026-03-31', description: 'Date de contre-passation (par défaut aujourd’hui)' })
+  @IsOptional()
+  @IsDateString()
+  dateContrepassation?: string;
+
+  @ApiPropertyOptional({ example: 'Erreur d’imputation sur le compte client' })
+  @IsOptional()
+  @IsString()
+  motif?: string;
+}

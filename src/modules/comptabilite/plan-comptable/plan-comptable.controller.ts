@@ -44,7 +44,7 @@ export class PlanComptableController {
     @Query('search') search?: string,
   ) {
     const tenantId = req.user?.tenantId || req.tenantId;
-    const computedStatut = statut || (actif === 'true' ? 'ACTIF' : actif === 'false' ? 'INACTIF' : undefined);
+    const computedStatut = statut || (actif === 'true' ? 'ACTIF' : actif === 'false' ? 'DESACTIVE' : undefined);
     return this.service.listComptes(
       tenantId,
       classe ? parseInt(classe, 10) : undefined,
@@ -122,7 +122,7 @@ export class PlanComptableController {
     @Query('search') search?: string,
   ) {
     const tenantId = req.user?.tenantId || req.tenantId;
-    const computedStatut = statut || (actif === 'true' ? 'ACTIF' : actif === 'false' ? 'INACTIF' : undefined);
+    const computedStatut = statut || (actif === 'true' ? 'ACTIF' : actif === 'false' ? 'DESACTIVE' : undefined);
     return this.service.listComptes(
       tenantId,
       classe ? parseInt(classe, 10) : undefined,
