@@ -6,8 +6,10 @@ import {
   Post,
   Query,
   Request,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../../common/guards/permissions.guard';
@@ -69,6 +71,38 @@ export class EtatsFinanciersController {
   @Permissions('compta.etats.read')
   async listModelesOfficiels(@Query('paysCode') paysCode?: string) {
     return this.etatsFinanciersService.listModelesOfficiels(paysCode || 'BJ');
+  }
+
+  @Post('export-xlsx')
+  @Permissions('compta.etats.read')
+  async exportEtatsExcel(
+    @Request() req: any,
+    @Res() res: Response,
+    @Body()
+    dto: {
+      exerciceId: string;
+      systemeRetenu?: 'SN' | 'SMT';
+      masquerRubriquesNulles?: boolean;
+    },
+  ) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    const { buffer, fileName } =
+      await this.etatsFinanciersService.exporterEtatsFinanciersExcel(
+        tenantId,
+        dto.exerciceId,
+        {
+          systemeRetenu: dto.systemeRetenu,
+          masquerRubriquesNulles: dto.masquerRubriquesNulles,
+        },
+      );
+
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('Content-Length', buffer.length);
+    return res.send(buffer);
   }
 
   // -------------------------------------------------------------------------

@@ -7,6 +7,19 @@ import {
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { RestitutionsService } from '../restitutions/restitutions.service';
 import { AuditService } from './audit.service';
+import {
+  computeBilanSN,
+  computeDureeMois,
+  computeNotesSN,
+  computeResultatSN,
+  computeSMT,
+  computeTftSN,
+  EntiteMetadata,
+  ExtraNotesData,
+  formatExerciceClos,
+} from './etats-financiers-calculator';
+import { EtatsFinanciersExcelBuilder } from './etats-financiers-excel.builder';
+import { BalanceAccountItem } from './syscohada-mapping';
 
 @Injectable()
 export class EtatsFinanciersService {
@@ -16,20 +29,355 @@ export class EtatsFinanciersService {
     private readonly auditService: AuditService,
   ) {}
 
-  /**
-   * UC-17 : Générer les états financiers annuels (Système Normal / SMT)
-   * Conformité SYSCOHADA (Bilan, Compte de Résultat, TFT).
-   * Règle EF-062 : Total Actif === Total Passif.
-   * Règle EF-063 : Edition définitive uniquement sur exercice CLOTURE ou ARCHIVE.
-   */
-  async genererEtatsFinanciers(
+  private toBalanceItems(lignes: any[]): BalanceAccountItem[] {
+    return (lignes || []).map((l: any) => ({
+      compteId: l.compteId || l.id || '',
+      numero: String(l.numero || l.numeroCompte || ''),
+      intitule: String(l.intitule || l.libelle || ''),
+      classe: Number(l.classe || String(l.numero || '0').charAt(0) || 0),
+      totalDebit: Number(l.soldeFinalDebit ?? l.totalDebit ?? 0),
+      totalCredit: Number(l.soldeFinalCredit ?? l.totalCredit ?? 0),
+      soldeDebiteur: Number(l.soldeFinalDebit || 0),
+      soldeCrediteur: Number(l.soldeFinalCredit || 0),
+    }));
+  }
+
+  private async collectExtraNotesData(
+    tenantId: string,
+    exercice: any,
+    taxContribuable?: any,
+    tenantSettings?: any,
+  ): Promise<ExtraNotesData> {
+    const exerciceId = exercice.id;
+    const dateCloture = exercice?.dateFin ? new Date(exercice.dateFin) : new Date();
+    const [
+      invoices,
+      stockLevels,
+      lastInventory,
+      lastReleve,
+      employes,
+      bulletins,
+      tresoLines,
+      supplierLines,
+    ] = await Promise.all([
+      (this.prisma as any).invoice
+        .findMany({
+          where: { tenantId, status: { in: ['issued', 'sent', 'partial', 'overdue'] } },
+          include: { client: { select: { companyName: true, tradeName: true } } },
+          take: 50,
+          orderBy: { issueDate: 'desc' },
+        })
+        .catch(() => []),
+      (this.prisma as any).stockLevel
+        .findMany({
+          where: { tenantId, qtyOnHand: { gt: 0 } },
+          include: {
+            stockItem: {
+              select: {
+                currentCmup: true,
+                commercialItem: { select: { reference: true, name: true, priceHt: true } },
+              },
+            },
+          },
+          take: 40,
+        })
+        .catch(() => []),
+      (this.prisma as any).inventorySession
+        .findFirst({
+          where: { tenantId, status: { in: ['validated', 'closed'] } },
+          orderBy: { validatedAt: 'desc' },
+          select: {
+            number: true,
+            validatedAt: true,
+            closedAt: true,
+            warehouse: { select: { name: true } },
+            _count: { select: { lines: true } },
+          },
+        })
+        .catch(() => null),
+      (this.prisma as any).comptaReleveBancaire
+        .findFirst({
+          where: { tenantId },
+          orderBy: { dateFin: 'desc' },
+          select: {
+            dateFin: true,
+            journal: { select: { codeJournal: true, libelle: true } },
+            _count: { select: { lignes: true } },
+          },
+        })
+        .catch(() => null),
+      (this.prisma as any).rhEmploye
+        .findMany({
+          where: { tenantId, isDeleted: false, statutEmploi: { not: 'SORTI' } },
+          select: {
+            id: true,
+            sexe: true,
+            nationaliteIso2: true,
+            contrats: {
+              where: { statut: 'ACTIF' },
+              orderBy: { dateDebut: 'desc' },
+              take: 1,
+              select: {
+                typeContrat: true,
+                salaireBaseMensuel: true,
+                categorieProfessionnelle: { select: { code: true, libelle: true } },
+                poste: { select: { intitule: true } },
+              },
+            },
+          },
+        })
+        .catch(() => []),
+      (this.prisma as any).rhBulletinPaie
+        .findMany({
+          where: {
+            tenantId,
+            ...(exercice?.dateDebut && exercice?.dateFin
+              ? {
+                  dateDebutPeriode: { gte: new Date(exercice.dateDebut) },
+                  dateFinPeriode: { lte: new Date(exercice.dateFin) },
+                }
+              : {}),
+          },
+          select: { employeId: true, totalSalaireBrut: true },
+        })
+        .catch(() => []),
+      (this.prisma as any).comptaEcritureLigne
+        .findMany({
+          where: {
+            ecriture: { tenantId, exerciceId, statut: 'VALIDEE' },
+            compte: { numeroCompte: { startsWith: '5' } },
+          },
+          include: {
+            ecriture: { select: { dateEcriture: true, libelle: true } },
+            compte: { select: { numeroCompte: true } },
+          },
+          orderBy: { ecriture: { dateEcriture: 'asc' } },
+          take: 25,
+        })
+        .catch(() => []),
+      (this.prisma as any).comptaEcritureLigne
+        .findMany({
+          where: {
+            ecriture: { tenantId, exerciceId, statut: 'VALIDEE' },
+            compte: { numeroCompte: { startsWith: '40' } },
+            montantCredit: { gt: 0 },
+            lettrageId: null,
+          },
+          include: {
+            ecriture: { select: { dateEcriture: true, numeroPiece: true, libelle: true } },
+            compteAuxiliaire: { select: { libelle: true } },
+          },
+          orderBy: { ecriture: { dateEcriture: 'desc' } },
+          take: 20,
+        })
+        .catch(() => []),
+    ]);
+
+    let unAnAuPlus = 0;
+    let unADeuxAns = 0;
+    let plusDeDeuxAns = 0;
+    const msParJour = 1000 * 60 * 60 * 24;
+
+    const creancesClients = (invoices || []).map((inv: any) => {
+      const montant = Number(inv.amountDue > 0 ? inv.amountDue : inv.totalTtc || 0);
+      const due = inv.dueDate ? new Date(inv.dueDate) : inv.issueDate ? new Date(inv.issueDate) : dateCloture;
+      const diffJours = Math.abs((due.getTime() - dateCloture.getTime()) / msParJour);
+      if (diffJours <= 365) unAnAuPlus += montant;
+      else if (diffJours <= 730) unADeuxAns += montant;
+      else plusDeDeuxAns += montant;
+
+      return {
+        date: inv.issueDate ? new Date(inv.issueDate).toISOString().slice(0, 10) : '',
+        numero: inv.number || inv.id?.slice(0, 8) || '',
+        client: inv.client?.companyName || inv.client?.tradeName || 'Client',
+        montant: Math.round(montant * 100) / 100,
+        datePaiement: inv.dueDate ? new Date(inv.dueDate).toISOString().slice(0, 10) : undefined,
+      };
+    });
+
+    const dettesFournisseurs = (supplierLines || []).map((l: any) => ({
+      date: l.ecriture?.dateEcriture ? new Date(l.ecriture.dateEcriture).toISOString().slice(0, 10) : '',
+      numero: l.ecriture?.numeroPiece || l.id?.slice(0, 8) || '',
+      fournisseur: l.compteAuxiliaire?.libelle || l.libelleLigne || l.ecriture?.libelle || 'Fournisseur',
+      montant: Number(l.montantCredit || 0),
+    }));
+
+    const stockItems = (stockLevels || []).slice(0, 20).map((s: any) => {
+      const q = Number(s.qtyOnHand || 0);
+      const pu = Number(
+        s.unitValue || s.stockItem?.currentCmup || s.stockItem?.commercialItem?.priceHt || 0,
+      );
+      const montant = Number(s.totalValue || q * pu);
+      return {
+        reference: s.stockItem?.commercialItem?.reference || '-',
+        designation: s.stockItem?.commercialItem?.name || 'Article',
+        quantite: q,
+        prixUnitaire: Math.round(pu * 100) / 100,
+        montant: Math.round(montant * 100) / 100,
+      };
+    });
+
+    const bulletinsByEmploye = new Map<string, number>();
+    for (const b of bulletins || []) {
+      bulletinsByEmploye.set(
+        b.employeId,
+        (bulletinsByEmploye.get(b.employeId) || 0) + Number(b.totalSalaireBrut || 0),
+      );
+    }
+
+    const emptyCat = () => ({
+      natH: 0, natF: 0, ohH: 0, ohF: 0, horsH: 0, horsF: 0, totEff: 0,
+      msNatH: 0, msNatF: 0, msOhH: 0, msOhF: 0, msHorsH: 0, msHorsF: 0, totMs: 0,
+    });
+    const parCategorie = {
+      YA: emptyCat(),
+      YB: emptyCat(),
+      YC: emptyCat(),
+      YD: emptyCat(),
+      YF: emptyCat(),
+      YG: emptyCat(),
+    };
+
+    const ohadaCountries = new Set([
+      'BJ', 'BF', 'CM', 'CF', 'KM', 'CG', 'CD', 'CI', 'GA', 'GN', 'GQ', 'GW', 'ML', 'NE', 'SN', 'TD', 'TG',
+    ]);
+    const paysBase = String(taxContribuable?.paysCode || 'BJ').toUpperCase();
+
+    const addToBucket = (
+      bucket: ReturnType<typeof emptyCat>,
+      zone: 'NAT' | 'OH' | 'HORS',
+      isF: boolean,
+      salaire: number,
+    ) => {
+      bucket.totEff += 1;
+      bucket.totMs = Math.round((bucket.totMs + salaire) * 100) / 100;
+      if (zone === 'NAT') {
+        if (isF) { bucket.natF += 1; bucket.msNatF += salaire; }
+        else { bucket.natH += 1; bucket.msNatH += salaire; }
+      } else if (zone === 'OH') {
+        if (isF) { bucket.ohF += 1; bucket.msOhF += salaire; }
+        else { bucket.ohH += 1; bucket.msOhH += salaire; }
+      } else {
+        if (isF) { bucket.horsF += 1; bucket.msHorsF += salaire; }
+        else { bucket.horsH += 1; bucket.msHorsH += salaire; }
+      }
+    };
+
+    let nationauxH = 0;
+    let nationauxF = 0;
+    let ohadaH = 0;
+    let ohadaF = 0;
+    let horsOhadaH = 0;
+    let horsOhadaF = 0;
+    let masseSalarialeAnnuelle = 0;
+
+    for (const emp of employes || []) {
+      const isF = String(emp.sexe || '').toUpperCase().startsWith('F');
+      const nat = String(emp.nationaliteIso2 || paysBase).toUpperCase();
+      const zone: 'NAT' | 'OH' | 'HORS' =
+        nat === paysBase ? 'NAT' : ohadaCountries.has(nat) ? 'OH' : 'HORS';
+
+      if (zone === 'NAT') { if (isF) nationauxF++; else nationauxH++; }
+      else if (zone === 'OH') { if (isF) ohadaF++; else ohadaH++; }
+      else { if (isF) horsOhadaF++; else horsOhadaH++; }
+
+      const contrat = emp.contrats?.[0];
+      const salaire =
+        bulletinsByEmploye.get(emp.id) ??
+        Number(contrat?.salaireBaseMensuel || 0) * 12;
+      masseSalarialeAnnuelle += salaire;
+
+      const catText = `${contrat?.categorieProfessionnelle?.code || ''} ${contrat?.categorieProfessionnelle?.libelle || ''} ${contrat?.poste?.intitule || ''}`.toUpperCase();
+      let catKey: 'YA' | 'YB' | 'YC' | 'YD' = 'YD';
+      if (catText.includes('DIR') || catText.includes('CADRE SUP') || catText.includes('INGENIEUR') || catText.includes('CAT_A')) {
+        catKey = 'YA';
+      } else if (catText.includes('CADRE') || catText.includes('TECH') || catText.includes('MAITRISE') || catText.includes('CAT_B')) {
+        catKey = 'YB';
+      } else if (catText.includes('OUVRIER') || catText.includes('AGENT') || catText.includes('QUALIF') || catText.includes('CAT_C')) {
+        catKey = 'YC';
+      }
+      addToBucket(parCategorie[catKey], zone, isF, salaire);
+
+      const isPermanent = !contrat || contrat.typeContrat === 'CDI';
+      addToBucket(parCategorie[isPermanent ? 'YF' : 'YG'], zone, isF, salaire);
+    }
+
+    const tresorerieJournalLines = (tresoLines || []).map((l: any) => {
+      const deb = Number(l.montantDebit || 0);
+      const cred = Number(l.montantCredit || 0);
+      const lib = String(l.libelleLigne || l.ecriture?.libelle || 'Mouvement trésorerie');
+      let ventilation = 'AUTRES';
+      if (lib.toLowerCase().includes('vente') || lib.toLowerCase().includes('client')) ventilation = 'VENTES';
+      else if (lib.toLowerCase().includes('achat') || lib.toLowerCase().includes('fournisseur')) ventilation = 'ACHATS';
+      else if (lib.toLowerCase().includes('loyer')) ventilation = 'LOYERS';
+      else if (lib.toLowerCase().includes('salaire') || lib.toLowerCase().includes('paie')) ventilation = 'SALAIRES';
+      else if (lib.toLowerCase().includes('impot') || lib.toLowerCase().includes('tva')) ventilation = 'IMPOTS';
+      return {
+        date: l.ecriture?.dateEcriture ? new Date(l.ecriture.dateEcriture).toISOString().slice(0, 10) : '',
+        libelle: lib,
+        recette: deb,
+        depense: cred,
+        ventilation,
+      };
+    });
+
+    const invDate = lastInventory?.validatedAt || lastInventory?.closedAt;
+    return {
+      creancesClients,
+      dettesFournisseurs,
+      stockItems,
+      tresorerieJournalLines,
+      inventaireStock: lastInventory && invDate
+        ? {
+            dateInventaire: new Date(invDate).toISOString().slice(0, 10),
+            numeroSession: lastInventory.number,
+            entrepot: lastInventory.warehouse?.name,
+            nbLignes: lastInventory._count?.lines || 0,
+          }
+        : undefined,
+      rapprochementBancaire: lastReleve?.dateFin
+        ? {
+            dateDernierReleve: new Date(lastReleve.dateFin).toISOString().slice(0, 10),
+            journalLibelle: lastReleve.journal?.libelle || lastReleve.journal?.codeJournal,
+            nbLignesRapprochees: lastReleve._count?.lignes || 0,
+          }
+        : undefined,
+      echeancesClients:
+        creancesClients.length > 0
+          ? {
+              unAnAuPlus: Math.round(unAnAuPlus * 100) / 100,
+              unADeuxAns: Math.round(unADeuxAns * 100) / 100,
+              plusDeDeuxAns: Math.round(plusDeDeuxAns * 100) / 100,
+            }
+          : undefined,
+      infosFiscales: {
+        secteurActivite: taxContribuable?.secteurActivite || undefined,
+        regimeCode: taxContribuable?.regimeImposition?.code || undefined,
+        regimeLibelle: taxContribuable?.regimeImposition?.libelle || undefined,
+        centreImpots: taxContribuable?.centreImpotsRattachement || undefined,
+        capitalDeclare: tenantSettings?.shareCapital || undefined,
+      },
+      rhStats: {
+        totalEmployes: (employes || []).length,
+        nationauxH,
+        nationauxF,
+        ohadaH,
+        ohadaF,
+        horsOhadaH,
+        horsOhadaF,
+        masseSalarialeAnnuelle: Math.round(masseSalarialeAnnuelle * 100) / 100,
+        parCategorie,
+      },
+    };
+  }
+
+  private async computeFinancialStatementsData(
     tenantId: string,
     exerciceId: string,
     options: {
       systemeRetenu?: 'SN' | 'SMT';
-      typeEdition?: 'PROVISOIRE' | 'DEFINITIF';
-    },
-    userId: string,
+      typeEdition?: 'PROVISOIRE' | 'DEFINITIF' | 'DEFINITIVE';
+    } = {},
   ) {
     const exercice = await (this.prisma as any).comptaExercice.findFirst({
       where: { id: exerciceId, tenantId },
@@ -40,7 +388,7 @@ export class EtatsFinanciersService {
     }
 
     const rawEdition = options.typeEdition || 'PROVISOIRE';
-    const isDefinitif = rawEdition === 'DEFINITIF' || (rawEdition as string) === 'DEFINITIVE';
+    const isDefinitif = rawEdition === 'DEFINITIF' || rawEdition === 'DEFINITIVE';
     const typeEditionPrisma = isDefinitif ? 'DEFINITIVE' : 'PROVISOIRE';
     if (isDefinitif && exercice.statut === 'OUVERT') {
       throw new ForbiddenException(
@@ -48,100 +396,125 @@ export class EtatsFinanciersService {
       );
     }
 
-    // Récupérer la balance générale 6 colonnes
-    const balance = await this.restitutionsService.getBalanceGenerale(tenantId, {
-      exerciceId,
+    // Rechercher jusqu'aux 4 exercices antérieurs (N-1 à N-4 pour comparatif et Note 31)
+    const exercicesAnterieurs = await (this.prisma as any).comptaExercice
+      .findMany({
+        where: {
+          tenantId,
+          id: { not: exerciceId },
+          dateFin: { lt: exercice.dateDebut },
+        },
+        orderBy: { dateFin: 'desc' },
+        take: 4,
+      })
+      .catch(() => []);
+
+    const exerciceN1 = exercicesAnterieurs[0] || null;
+    const olderExercices = exercicesAnterieurs.slice(1, 4); // N-2, N-3, N-4
+
+    const [balanceN, balanceN1, olderBalances, tenant, tenantSettings, taxContribuable, seuils] =
+      await Promise.all([
+        this.restitutionsService.getBalanceGenerale(tenantId, { exerciceId }),
+        exerciceN1
+          ? this.restitutionsService.getBalanceGenerale(tenantId, { exerciceId: exerciceN1.id }).catch(() => ({ lignes: [] }))
+          : Promise.resolve({ lignes: [] }),
+        Promise.all(
+          olderExercices.map((ex: any) =>
+            this.restitutionsService
+              .getBalanceGenerale(tenantId, { exerciceId: ex.id })
+              .then((bal) => ({ ex, bal }))
+              .catch(() => ({ ex, bal: { lignes: [] } })),
+          ),
+        ),
+        (this.prisma as any).tenant.findUnique({ where: { id: tenantId } }).catch(() => null),
+        (this.prisma as any).tenantSettings.findUnique({ where: { tenantId } }).catch(() => null),
+        (this.prisma as any).taxContribuable
+          .findFirst({
+            where: { tenantId, isDeleted: false },
+            include: { regimeImposition: { select: { code: true, libelle: true, obligationComptable: true } } },
+          })
+          .catch(() => null),
+        (this.prisma as any).comptaSeuilSystemeComptable.findFirst({ orderBy: { dateDebutValidite: 'desc' } }).catch(() => null),
+      ]);
+
+    const extras = await this.collectExtraNotesData(tenantId, exercice, taxContribuable, tenantSettings);
+
+    // Historique N-2 à N-4 pour la Note 31
+    extras.historiqueExercices = (olderBalances || []).map(({ ex, bal }: any) => {
+      const items = this.toBalanceItems(bal?.lignes || []);
+      const resOld = computeResultatSN(items, []);
+      const sumPfx = (prefixes: string[], creditMinusDebit = true) =>
+        items
+          .filter((a) => prefixes.some((p) => a.numero.startsWith(p)))
+          .reduce(
+            (s, a) =>
+              s + (creditMinusDebit ? a.totalCredit - a.totalDebit : a.totalDebit - a.totalCredit),
+            0,
+          );
+      return {
+        annee: ex.dateFin ? new Date(ex.dateFin).getFullYear() : 0,
+        capital: Math.round(sumPfx(['101', '102', '103', '104'], true) * 100) / 100,
+        chiffreAffaires: resOld.mapN.XB || 0,
+        rao: resOld.mapN.XG || 0,
+        participation: Math.abs(resOld.mapN.RQ || 0),
+        impot: Math.abs(resOld.mapN.RS || 0),
+        resultatNet: resOld.mapN.XI || 0,
+        masseSalariale: Math.round(sumPfx(['661', '662', '663'], false) * 100) / 100,
+        avantagesSociaux: Math.round(sumPfx(['664', '668'], false) * 100) / 100,
+      };
     });
 
-    // 1. Calcul du Compte de Résultat SYSCOHADA
-    let produitsExploitation = 0;
-    let chargesExploitation = 0;
-    let produitsFinanciers = 0;
-    let chargesFinancieres = 0;
-    let produitsHao = 0;
-    let chargesHao = 0;
-    let impotSurResultat = 0;
+    const balItemsN = this.toBalanceItems(balanceN?.lignes || []);
+    const balItemsN1 = this.toBalanceItems((balanceN1 as any)?.lignes || []);
 
-    // 2. Calcul du Bilan SYSCOHADA
-    let actifImmobilise = 0;
-    let actifCirculant = 0;
-    let tresorerieActif = 0;
+    const anneeN = exercice.annee ?? (exercice.dateFin ? new Date(exercice.dateFin).getFullYear() : new Date().getFullYear());
+    const anneeN1 = exerciceN1?.annee ?? anneeN - 1;
+    const entite: EntiteMetadata = {
+      nom: tenantSettings?.legalName || tenantSettings?.tradeName || tenant?.name || 'Entreprise',
+      ifu: taxContribuable?.identifiantFiscalUnique || tenantSettings?.vatNumber || '',
+      rccm: tenantSettings?.registrationNumber || tenantSettings?.siret || '',
+      adresse: tenantSettings?.companyAddress ? JSON.stringify(tenantSettings.companyAddress) : '',
+      paysCode: taxContribuable?.paysCode || 'BJ',
+      devise: tenantSettings?.primaryCurrency || 'XOF',
+      exerciceClos: formatExerciceClos(exercice.dateFin, anneeN),
+      anneeN,
+      anneeN1,
+      dureeMois: computeDureeMois(exercice.dateDebut, exercice.dateFin),
+    };
 
-    let capitauxPropres = 0;
-    let dettesFinancieres = 0;
-    let passifCirculant = 0;
-    let tresoreriePassif = 0;
+    const resSn = computeResultatSN(balItemsN, balItemsN1);
+    const caExercice = Math.round((resSn.mapN.XB || 0) * 100) / 100;
+    const seuilSmt = seuils ? Number(seuils.seuilCaSmt) : 50000000;
+    const systemeSuggere: 'SN' | 'SMT' = caExercice < seuilSmt ? 'SMT' : 'SN';
+    const systemeRetenu: 'SN' | 'SMT' =
+      options.systemeRetenu || (exercice.systemeComptable as 'SN' | 'SMT') || systemeSuggere;
 
-    for (const ligne of balance.lignes) {
-      const num = ligne.numero;
-      const soldeDeb = ligne.soldeFinalDebit;
-      const soldeCred = ligne.soldeFinalCredit;
-      const soldeNet = soldeDeb - soldeCred; // Positif si débiteur, négatif si créditeur
+    const templateBilan = await (this.prisma as any).comptaFinancialStatementTemplate
+      .findFirst({
+        where: { systemeComptable: systemeRetenu, typeEtat: 'BILAN' },
+        include: { lignes: { orderBy: { ordreAffichage: 'asc' } } },
+        orderBy: { dateDebutValidite: 'desc' },
+      })
+      .catch(() => null);
 
-      // Compte de Résultat
-      if (num.startsWith('70') || num.startsWith('71') || num.startsWith('72') || num.startsWith('73') || num.startsWith('74') || num.startsWith('75')) {
-        produitsExploitation += soldeCred - soldeDeb;
-      } else if (num.startsWith('60') || num.startsWith('61') || num.startsWith('62') || num.startsWith('63') || num.startsWith('64') || num.startsWith('65')) {
-        chargesExploitation += soldeDeb - soldeCred;
-      } else if (num.startsWith('77')) {
-        produitsFinanciers += soldeCred - soldeDeb;
-      } else if (num.startsWith('67')) {
-        chargesFinancieres += soldeDeb - soldeCred;
-      } else if (num.startsWith('82') || num.startsWith('84') || num.startsWith('86') || num.startsWith('88')) {
-        produitsHao += soldeCred - soldeDeb;
-      } else if (num.startsWith('81') || num.startsWith('83') || num.startsWith('85')) {
-        chargesHao += soldeDeb - soldeCred;
-      } else if (num.startsWith('89') || num.startsWith('695')) {
-        impotSurResultat += soldeDeb - soldeCred;
-      }
+    const bilanSn = computeBilanSN(balItemsN, balItemsN1, resSn.mapN.XI || 0, resSn.mapN1.XI || 0);
+    const tftSn = computeTftSN(bilanSn.mapN, bilanSn.mapN1, resSn.mapN, resSn.mapN1, balItemsN, balItemsN1);
+    const notesSn = computeNotesSN(
+      entite,
+      balItemsN,
+      balItemsN1,
+      bilanSn.mapN,
+      bilanSn.mapN1,
+      resSn.mapN,
+      resSn.mapN1,
+      { ...tftSn.mapN, FA_N1: tftSn.mapN1.FA || 0 },
+      extras,
+    );
 
-      // Bilan - Actif
-      if (num.startsWith('2')) {
-        // Immobilisations (brut net amortissement)
-        if (num.startsWith('28') || num.startsWith('29')) {
-          actifImmobilise -= (soldeCred - soldeDeb);
-        } else {
-          actifImmobilise += (soldeDeb - soldeCred);
-        }
-      } else if (num.startsWith('3') || (num.startsWith('41') || num.startsWith('445') || num.startsWith('46'))) {
-        // Stocks et créances d'exploitation
-        if (soldeNet > 0) actifCirculant += soldeNet;
-        else passifCirculant += Math.abs(soldeNet);
-      } else if (num.startsWith('5')) {
-        // Trésorerie
-        if (num.startsWith('56')) {
-          // Crédits de trésorerie / découverts
-          tresoreriePassif += (soldeCred - soldeDeb);
-        } else {
-          if (soldeNet > 0) tresorerieActif += soldeNet;
-          else tresoreriePassif += Math.abs(soldeNet);
-        }
-      }
+    const smt = computeSMT(entite, balItemsN, balItemsN1, extras);
 
-      // Bilan - Passif
-      if (num.startsWith('10') || num.startsWith('11') || num.startsWith('12') || num.startsWith('14')) {
-        capitauxPropres += (soldeCred - soldeDeb);
-      } else if (num.startsWith('16') || num.startsWith('17') || num.startsWith('18')) {
-        dettesFinancieres += (soldeCred - soldeDeb);
-      } else if (num.startsWith('40') || num.startsWith('42') || num.startsWith('43') || num.startsWith('444')) {
-        if (soldeNet < 0) passifCirculant += Math.abs(soldeNet);
-        else actifCirculant += soldeNet;
-      }
-    }
-
-    // Calculs intermédiaires de résultat
-    const resultatExploitation = produitsExploitation - chargesExploitation;
-    const resultatFinancier = produitsFinanciers - chargesFinancieres;
-    const resultatActivitesOrdinaires = resultatExploitation + resultatFinancier;
-    const resultatHao = produitsHao - chargesHao;
-    const resultatNet = resultatActivitesOrdinaires + resultatHao - impotSurResultat;
-
-    // Intégration du résultat net dans les capitaux propres au passif du bilan (compte 131/139)
-    capitauxPropres += resultatNet;
-
-    const totalActif = Math.round((actifImmobilise + actifCirculant + tresorerieActif) * 100) / 100;
-    const totalPassif = Math.round((capitauxPropres + dettesFinancieres + passifCirculant + tresoreriePassif) * 100) / 100;
-
+    const totalActif = systemeRetenu === 'SMT' ? smt.smtData.bilan.totalActifN : bilanSn.mapN.BZ?.net || 0;
+    const totalPassif = systemeRetenu === 'SMT' ? smt.smtData.bilan.totalPassifN : bilanSn.mapN.DZ?.net || 0;
     const bilanEquilibre = Math.abs(totalActif - totalPassif) < 1.0;
 
     if (isDefinitif && !bilanEquilibre) {
@@ -150,132 +523,91 @@ export class EtatsFinanciersService {
       );
     }
 
-    // Calcul du CA (comptes 70) et suggestion automatique SN vs SMT (EF-061 / §4.4)
-    const caExercice = balance.lignes
-      .filter((l: any) => String(l.numero).startsWith('70'))
-      .reduce((s: number, l: any) => s + (Number(l.soldeFinalCredit || 0) - Number(l.soldeFinalDebit || 0)), 0);
+    return {
+      exercice,
+      exerciceN1Id: exerciceN1?.id || null,
+      hasExerciceN1: Boolean(exerciceN1),
+      anneeN,
+      anneeN1,
+      entite,
+      caExercice,
+      seuilSmt,
+      systemeSuggere,
+      systemeRetenu,
+      typeEditionPrisma,
+      seuils,
+      templateBilan,
+      bilanSn,
+      resSn,
+      tftSn,
+      notesSn,
+      smt,
+      totalActif,
+      totalPassif,
+      bilanEquilibre,
+    };
+  }
 
-    const [tenant, seuils, templateBilan] = await Promise.all([
-      (this.prisma as any).tenant.findUnique({ where: { id: tenantId } }).catch(() => null),
-      (this.prisma as any).comptaSeuilSystemeComptable.findFirst({ orderBy: { dateDebutValidite: 'desc' } }).catch(() => null),
-      (this.prisma as any).comptaFinancialStatementTemplate.findFirst({
-        where: { systemeComptable: options.systemeRetenu || 'SN', typeEtat: 'BILAN' },
-        include: { lignes: { orderBy: { ordreAffichage: 'asc' } } },
-        orderBy: { dateDebutValidite: 'desc' },
-      }).catch(() => null),
-    ]);
-
-    const seuilSmt = seuils ? Number(seuils.seuilCaSmt) : 50000000;
-    const systemeSuggere: 'SN' | 'SMT' = caExercice < seuilSmt ? 'SMT' : 'SN';
-    const systemeRetenu: 'SN' | 'SMT' = options.systemeRetenu || (exercice.systemeComptable as 'SN' | 'SMT') || systemeSuggere;
+  /**
+   * UC-17 : Générer les états financiers annuels (Système Normal 55 feuilles / SMT 9 feuilles)
+   * Conformité SYSCOHADA Révisé (Bilan, Compte de Résultat, TFT, Notes Annexes 1..36).
+   */
+  async genererEtatsFinanciers(
+    tenantId: string,
+    exerciceId: string,
+    options: {
+      systemeRetenu?: 'SN' | 'SMT';
+      typeEdition?: 'PROVISOIRE' | 'DEFINITIF';
+    },
+    userId: string,
+  ) {
+    const data = await this.computeFinancialStatementsData(tenantId, exerciceId, options);
+    const {
+      exercice,
+      anneeN,
+      anneeN1,
+      hasExerciceN1,
+      entite,
+      caExercice,
+      seuilSmt,
+      systemeSuggere,
+      systemeRetenu,
+      typeEditionPrisma,
+      seuils,
+      templateBilan,
+      bilanSn,
+      resSn,
+      tftSn,
+      notesSn,
+      smt,
+      totalActif,
+      totalPassif,
+      bilanEquilibre,
+    } = data;
 
     // Enregistrer la configuration retenue (EF-061)
-    await (this.prisma as any).comptaFinancialStatementConfig.upsert({
-      where: { tenantId_exerciceId: { tenantId, exerciceId } },
-      update: {
-        caReference: caExercice,
-        seuilAppliqueId: seuils?.id || null,
-        systemeRetenu,
-        forceManuellement: systemeRetenu !== systemeSuggere,
-      },
-      create: {
-        tenantId,
-        exerciceId,
-        caReference: caExercice,
-        seuilAppliqueId: seuils?.id || null,
-        systemeRetenu,
-        forceManuellement: systemeRetenu !== systemeSuggere,
-      },
-    }).catch(() => {});
+    await (this.prisma as any).comptaFinancialStatementConfig
+      .upsert({
+        where: { tenantId_exerciceId: { tenantId, exerciceId } },
+        update: {
+          caReference: caExercice,
+          seuilAppliqueId: seuils?.id || null,
+          systemeRetenu,
+          forceManuellement: systemeRetenu !== systemeSuggere,
+        },
+        create: {
+          tenantId,
+          exerciceId,
+          caReference: caExercice,
+          seuilAppliqueId: seuils?.id || null,
+          systemeRetenu,
+          forceManuellement: systemeRetenu !== systemeSuggere,
+        },
+      })
+      .catch(() => {});
 
-    // Helper pour agréger des comptes par préfixes
-    const sumDebCred = (prefixes: string[], mode: 'DEBIT' | 'CREDIT' | 'NET_DEBIT' | 'NET_CREDIT') => {
-      return balance.lignes
-        .filter((l: any) => prefixes.some((p) => String(l.numero).startsWith(p)))
-        .reduce((acc: number, l: any) => {
-          const d = Number(l.soldeFinalDebit || 0);
-          const c = Number(l.soldeFinalCredit || 0);
-          if (mode === 'DEBIT') return acc + (d - c);
-          if (mode === 'CREDIT') return acc + (c - d);
-          if (mode === 'NET_DEBIT') return acc + Math.max(0, d - c);
-          return acc + Math.max(0, c - d);
-        }, 0);
-    };
-
-    // Postes détaillés du Bilan SYSCOHADA (SN)
-    const postesBilan = [
-      { ref: 'AD', section: 'ACTIF', libelle: 'Immobilisations incorporelles', brut: sumDebCred(['21'], 'DEBIT'), amort: sumDebCred(['281', '291'], 'CREDIT') },
-      { ref: 'AJ', section: 'ACTIF', libelle: 'Terrains', brut: sumDebCred(['22'], 'DEBIT'), amort: sumDebCred(['282', '292'], 'CREDIT') },
-      { ref: 'AK', section: 'ACTIF', libelle: 'Bâtiments', brut: sumDebCred(['23'], 'DEBIT'), amort: sumDebCred(['283', '293'], 'CREDIT') },
-      { ref: 'AM', section: 'ACTIF', libelle: 'Matériel, mobilier et actifs biologiques', brut: sumDebCred(['24'], 'DEBIT'), amort: sumDebCred(['284', '294'], 'CREDIT') },
-      { ref: 'AQ', section: 'ACTIF', libelle: 'Immobilisations financières', brut: sumDebCred(['26', '27'], 'DEBIT'), amort: sumDebCred(['296', '297'], 'CREDIT') },
-      { ref: 'BB', section: 'ACTIF', libelle: 'Stocks et en-cours', brut: sumDebCred(['31', '32', '33', '34', '35', '36', '37', '38'], 'DEBIT'), amort: sumDebCred(['39'], 'CREDIT') },
-      { ref: 'BI', section: 'ACTIF', libelle: 'Clients', brut: sumDebCred(['41'], 'NET_DEBIT'), amort: sumDebCred(['491'], 'CREDIT') },
-      { ref: 'BJ', section: 'ACTIF', libelle: 'Autres créances', brut: sumDebCred(['445', '46', '47'], 'NET_DEBIT'), amort: 0 },
-      { ref: 'BS', section: 'ACTIF', libelle: 'Banques, chèques postaux, caisse et assimilés', brut: sumDebCred(['51', '52', '53', '54', '57'], 'NET_DEBIT'), amort: 0 },
-      { ref: 'CA', section: 'PASSIF', libelle: 'Capital', brut: sumDebCred(['101', '102', '103', '104'], 'CREDIT'), amort: 0 },
-      { ref: 'CF', section: 'PASSIF', libelle: 'Réserves indisponibles & libres', brut: sumDebCred(['11'], 'CREDIT'), amort: 0 },
-      { ref: 'CH', section: 'PASSIF', libelle: 'Report à nouveau (+ ou -)', brut: sumDebCred(['12'], 'CREDIT'), amort: 0 },
-      { ref: 'CJ', section: 'PASSIF', libelle: 'Résultat net de l’exercice (bénéfice + ou perte -)', brut: resultatNet, amort: 0 },
-      { ref: 'DA', section: 'PASSIF', libelle: 'Emprunts et dettes financières diverses', brut: sumDebCred(['16', '17', '18'], 'CREDIT'), amort: 0 },
-      { ref: 'DJ', section: 'PASSIF', libelle: 'Fournisseurs d’exploitation', brut: sumDebCred(['40'], 'NET_CREDIT'), amort: 0 },
-      { ref: 'DK', section: 'PASSIF', libelle: 'Dettes fiscales et sociales', brut: sumDebCred(['42', '43', '443', '444', '447'], 'NET_CREDIT'), amort: 0 },
-      { ref: 'DQ', section: 'PASSIF', libelle: 'Banques, crédits d’escompte et de trésorerie', brut: sumDebCred(['56', '52', '57'], 'NET_CREDIT'), amort: 0 },
-    ].map((p) => ({ ...p, net: p.brut - p.amort }));
-
-    // Postes détaillés du Compte de Résultat SYSCOHADA (avec distinction EF-063 RP-66 / RP-HAO)
-    const ventesMarchandises = sumDebCred(['701'], 'CREDIT');
-    const achatsMarchandises = sumDebCred(['601'], 'DEBIT');
-    const varStocksMarch = sumDebCred(['6031'], 'DEBIT');
-    const margeCommerciale = ventesMarchandises - achatsMarchandises - varStocksMarch;
-    const chiffreAffaires = caExercice;
-    const chargesPersonnel = sumDebCred(['66'], 'DEBIT');
-    const dotationsAmort = sumDebCred(['681', '691'], 'DEBIT');
-    const autresChargesHao = sumDebCred(['83', '85'], 'DEBIT');
-    const ebe = resultatExploitation + dotationsAmort;
-
-    const postesResultat = [
-      { ref: 'TA', refOfficielle: 'TA', libelle: 'Ventes de marchandises', signe: '+', montant: ventesMarchandises },
-      { ref: 'RA', refOfficielle: 'RA', libelle: 'Achats de marchandises', signe: '-', montant: achatsMarchandises },
-      { ref: 'RB', refOfficielle: 'RB', libelle: 'Variation de stocks de marchandises', signe: '-/+', montant: varStocksMarch },
-      { ref: 'XA', refOfficielle: 'XA', libelle: 'MARGE COMMERCIALE', signe: '=', montant: margeCommerciale, total: true },
-      { ref: 'XB', refOfficielle: 'XB', libelle: 'CHIFFRE D’AFFAIRES (TA + TC + TD)', signe: '=', montant: chiffreAffaires, total: true },
-      { ref: 'RP-66', refOfficielle: 'RP', libelle: 'Charges de personnel (Compte 66)', signe: '-', montant: chargesPersonnel },
-      { ref: 'XD', refOfficielle: 'XD', libelle: 'EXCÉDENT BRUT D’EXPLOITATION (EBE)', signe: '=', montant: ebe, total: true },
-      { ref: 'XE', refOfficielle: 'XE', libelle: 'RÉSULTAT D’EXPLOITATION', signe: '=', montant: resultatExploitation, total: true },
-      { ref: 'XF', refOfficielle: 'XF', libelle: 'RÉSULTAT FINANCIER', signe: '=', montant: resultatFinancier, total: true },
-      { ref: 'XG', refOfficielle: 'XG', libelle: 'RÉSULTAT DES ACTIVITÉS ORDINAIRES', signe: '=', montant: resultatActivitesOrdinaires, total: true },
-      { ref: 'RP-HAO', refOfficielle: 'RP', libelle: 'Autres charges H.A.O. (Comptes 83/85)', signe: '-', montant: autresChargesHao },
-      { ref: 'XH', refOfficielle: 'XH', libelle: 'RÉSULTAT HORS ACTIVITÉS ORDINAIRES (HAO)', signe: '=', montant: resultatHao, total: true },
-      { ref: 'RS', refOfficielle: 'RS', libelle: 'Impôts sur le résultat', signe: '-', montant: impotSurResultat },
-      { ref: 'XI', refOfficielle: 'XI', libelle: 'RÉSULTAT NET DE L’EXERCICE', signe: '=', montant: resultatNet, total: true },
-    ];
-
-    // Calcul TFT méthode indirecte (§4.6)
-    const valeurComptableCessions = sumDebCred(['654'], 'DEBIT');
-    const produitsCessions = sumDebCred(['754'], 'CREDIT');
-    const cafg = ebe - valeurComptableCessions + produitsCessions + produitsFinanciers + produitsHao - chargesFinancieres - chargesHao - impotSurResultat;
-    const varStocks = sumDebCred(['3'], 'DEBIT');
-    const varCreances = sumDebCred(['41', '445', '46'], 'NET_DEBIT');
-    const varDettes = sumDebCred(['40', '42', '43', '444'], 'NET_CREDIT');
-    const varBfr = varStocks + varCreances - varDettes;
-    const fluxOperationnels = cafg - varBfr;
-    const fluxInvestissement = -(sumDebCred(['21', '22', '23', '24', '26', '27'], 'DEBIT') - produitsCessions);
-    const fluxFinancement = sumDebCred(['10', '16', '17', '18'], 'CREDIT');
-    const tresorerieDebut = balance.totaux.soldeInitialDebit - balance.totaux.soldeInitialCredit;
-    const tresorerieFin = tresorerieActif - tresoreriePassif;
-
-    // Notes Annexes structurées (EF-060 / UC-17)
-    const notesAnnexesData = [
-      { numeroNote: 'NOTE_1', libelleNote: 'Dettes garanties par des sûretés réelles & Engagements', contenuJson: { dettesFinancieres, montant: dettesFinancieres } },
-      { numeroNote: 'NOTE_3A', libelleNote: 'Immobilisations brutes et amortissements', contenuJson: { actifImmobiliseBrut: sumDebCred(['21', '22', '23', '24', '26', '27'], 'DEBIT'), amortissements: sumDebCred(['28', '29'], 'CREDIT'), net: actifImmobilise } },
-      { numeroNote: 'NOTE_6', libelleNote: 'Stocks et en-cours', contenuJson: { stocks: sumDebCred(['3'], 'DEBIT') } },
-      { numeroNote: 'NOTE_7', libelleNote: 'Clients et comptes rattachés', contenuJson: { clients: sumDebCred(['41'], 'NET_DEBIT') } },
-      { numeroNote: 'NOTE_17', libelleNote: 'Fournisseurs d’exploitation', contenuJson: { fournisseurs: sumDebCred(['40'], 'NET_CREDIT') } },
-      { numeroNote: 'NOTE_21', libelleNote: 'Chiffre d’affaires et autres produits', contenuJson: { chiffreAffaires, produitsExploitation } },
-      { numeroNote: 'NOTE_27', libelleNote: 'Charges de personnel', contenuJson: { chargesPersonnel } },
-      { numeroNote: 'NOTE_36', libelleNote: 'Table des codes et identification entité', contenuJson: { raisonSociale: tenant?.name || '', ifu: tenant?.taxIdNumber || '', pays: 'BJ', systemeRetenu } },
-    ];
+    const activeNotes = systemeRetenu === 'SMT' ? smt.notesAnnexes : notesSn.notesAnnexes;
+    const activeListeNotes = systemeRetenu === 'SMT' ? smt.listeNotes : notesSn.listeNotes;
 
     // Sauvegarder une nouvelle édition dans compta_etat_financier_genere (EF-065 : jamais écrasée)
     const etatGenere = await (this.prisma as any).comptaEtatFinancierGenere.create({
@@ -288,79 +620,166 @@ export class EtatsFinanciersService {
         totalPassif,
         generePar: userId,
         notesAnnexes: {
-          create: notesAnnexesData,
+          create: activeNotes.map((n) => ({
+            numeroNote: n.numeroNote.slice(0, 10),
+            libelleNote: n.libelleNote.slice(0, 255),
+            contenuJson: n.contenuJson,
+          })),
         },
       },
       include: { notesAnnexes: true },
     });
 
-    await this.auditService.tracer(tenantId, 'ETATS_FINANCIERS', 'GENERATION_ETATS_FINANCIERS', userId || 'SYSTEM', {
-      entiteType: 'ComptaEtatFinancierGenere',
-      entiteId: etatGenere.id,
-      detailsJson: { systemeRetenu, typeEdition: typeEditionPrisma, totalActif, totalPassif, resultatNet },
-    }).catch(() => {});
+    const resultatNet =
+      systemeRetenu === 'SMT' ? smt.smtData.resultat.resultatExerciceN : resSn.mapN.XI || 0;
+
+    await this.auditService
+      .tracer(tenantId, 'ETATS_FINANCIERS', 'GENERATION_ETATS_FINANCIERS', userId || 'SYSTEM', {
+        entiteType: 'ComptaEtatFinancierGenere',
+        entiteId: etatGenere.id,
+        detailsJson: { systemeRetenu, typeEdition: typeEditionPrisma, totalActif, totalPassif, resultatNet },
+      })
+      .catch(() => {});
+
+    const produitsExploitation = Math.round(
+      ((resSn.mapN.TA || 0) +
+        (resSn.mapN.TB || 0) +
+        (resSn.mapN.TC || 0) +
+        (resSn.mapN.TD || 0) +
+        (resSn.mapN.TE || 0) +
+        (resSn.mapN.TF || 0) +
+        (resSn.mapN.TG || 0) +
+        (resSn.mapN.TH || 0) +
+        (resSn.mapN.TI || 0) +
+        (resSn.mapN.TJ || 0)) *
+        100,
+    ) / 100;
+    const chargesExploitation = Math.round(
+      Math.abs(
+        (resSn.mapN.RA || 0) +
+          (resSn.mapN.RB || 0) +
+          (resSn.mapN.RC || 0) +
+          (resSn.mapN.RD || 0) +
+          (resSn.mapN.RE || 0) +
+          (resSn.mapN.RF || 0) +
+          (resSn.mapN.RG || 0) +
+          (resSn.mapN.RH || 0) +
+          (resSn.mapN.RI || 0) +
+          (resSn.mapN.RJ || 0) +
+          (resSn.mapN.RK || 0) +
+          (resSn.mapN.RL || 0),
+      ) * 100,
+    ) / 100;
 
     return {
       id: etatGenere.id,
       exerciceId,
-      annee: exercice.annee ?? (exercice.dateDebut ? new Date(exercice.dateDebut).getFullYear() : new Date().getFullYear()),
+      annee: anneeN,
+      anneeN1,
+      hasExerciceN1,
       systemeComptable: systemeRetenu,
       systemeSuggere,
       caExercice,
       seuilSmt,
       typeEdition: typeEditionPrisma,
       genereLe: etatGenere.genereLe,
-      entite: {
-        nom: tenant?.name || 'Entreprise',
-        ifu: tenant?.taxIdNumber || tenant?.registrationNumber || '',
-        rccm: tenant?.registrationNumber || '',
-      },
+      entite,
       modeleOfficielConfigure: Boolean(templateBilan),
+      feuillesOfficielCount: systemeRetenu === 'SMT' ? 9 : 55,
       bilan: {
         actif: {
-          actifImmobilise,
-          actifCirculant,
-          tresorerieActif,
+          actifImmobilise: bilanSn.mapN.AZ?.net || 0,
+          actifCirculant: bilanSn.mapN.BK?.net || 0,
+          tresorerieActif: bilanSn.mapN.BT?.net || 0,
+          ecartsConversionActif: bilanSn.mapN.BU?.net || 0,
           totalActif,
         },
         passif: {
-          capitauxPropres,
-          dettesFinancieres,
-          passifCirculant,
-          tresoreriePassif,
+          capitauxPropres: bilanSn.mapN.CP?.net || 0,
+          dettesFinancieres: bilanSn.mapN.DD?.net || 0,
+          passifCirculant: bilanSn.mapN.DP?.net || 0,
+          tresoreriePassif: bilanSn.mapN.DT?.net || 0,
+          ecartsConversionPassif: bilanSn.mapN.DV?.net || 0,
           totalPassif,
         },
         equilibre: bilanEquilibre,
-        ecart: Math.abs(totalActif - totalPassif),
+        ecart: Math.round(Math.abs(totalActif - totalPassif) * 100) / 100,
       },
-      postesBilan,
+      postesBilan: bilanSn.postes,
       compteResultat: {
+        margeCommerciale: resSn.mapN.XA || 0,
+        chiffreAffaires: resSn.mapN.XB || 0,
+        valeurAjoutee: resSn.mapN.XC || 0,
+        ebe: resSn.mapN.XD || 0,
         produitsExploitation,
         chargesExploitation,
-        resultatExploitation,
-        produitsFinanciers,
-        chargesFinancieres,
-        resultatFinancier,
-        resultatActivitesOrdinaires,
-        produitsHao,
-        chargesHao,
-        resultatHao,
-        impotSurResultat,
+        resultatExploitation: resSn.mapN.XE || 0,
+        produitsFinanciers: Math.round(((resSn.mapN.TK || 0) + (resSn.mapN.TL || 0) + (resSn.mapN.TM || 0)) * 100) / 100,
+        chargesFinancieres: Math.round(Math.abs((resSn.mapN.RM || 0) + (resSn.mapN.RN || 0)) * 100) / 100,
+        resultatFinancier: resSn.mapN.XF || 0,
+        resultatActivitesOrdinaires: resSn.mapN.XG || 0,
+        produitsHao: Math.round(((resSn.mapN.TN || 0) + (resSn.mapN.TO || 0)) * 100) / 100,
+        chargesHao: Math.round(Math.abs((resSn.mapN.RO || 0) + (resSn.mapN.RP || 0)) * 100) / 100,
+        resultatHao: resSn.mapN.XH || 0,
+        impotSurResultat: Math.abs(resSn.mapN.RS || 0),
         resultatNet,
       },
-      postesResultat,
+      postesResultat: resSn.postes,
       fluxTresorerie: {
-        cafg,
-        variationBfr: varBfr,
-        fluxOperationnels,
-        fluxInvestissement,
-        fluxFinancement,
-        tresorerieNetteDebut: tresorerieDebut,
-        variationTresorerie: tresorerieFin - tresorerieDebut,
-        tresorerieNetteFin: tresorerieFin,
+        cafg: tftSn.mapN.FA || 0,
+        variationBfr: tftSn.mapN.BFR || 0,
+        fluxOperationnels: tftSn.mapN.ZB || 0,
+        fluxInvestissement: tftSn.mapN.ZC || 0,
+        fluxFinancement: tftSn.mapN.ZF || 0,
+        tresorerieNetteDebut: tftSn.mapN.ZA || 0,
+        variationTresorerie: tftSn.mapN.ZG || 0,
+        tresorerieNetteFin: tftSn.mapN.ZH || 0,
       },
+      postesTft: tftSn.postes,
+      listeNotes: activeListeNotes,
       notesAnnexes: etatGenere.notesAnnexes,
+      smtData: smt.smtData,
     };
+  }
+
+  /**
+   * Exporter le classeur officiel SYSCOHADA (.xlsx) :
+   * - Système Normal (SN) : 55 feuilles avec conservation intégrale des styles et mises en forme
+   * - Système Minimal de Trésorerie (SMT) : 9 feuilles officielles
+   */
+  async exporterEtatsFinanciersExcel(
+    tenantId: string,
+    exerciceId: string,
+    options: {
+      systemeRetenu?: 'SN' | 'SMT';
+      masquerRubriquesNulles?: boolean;
+    } = {},
+  ): Promise<{ buffer: Buffer; fileName: string; systemeRetenu: 'SN' | 'SMT'; annee: number }> {
+    const data = await this.computeFinancialStatementsData(tenantId, exerciceId, {
+      systemeRetenu: options.systemeRetenu,
+      typeEdition: 'PROVISOIRE',
+    });
+
+    const buffer =
+      data.systemeRetenu === 'SMT'
+        ? await EtatsFinanciersExcelBuilder.buildSMTWorkbook({
+            entite: data.entite,
+            smtData: data.smt.smtData,
+            listeNotes: data.smt.listeNotes,
+            masquerRubriquesNulles: options.masquerRubriquesNulles,
+          })
+        : await EtatsFinanciersExcelBuilder.buildSNWorkbook({
+            entite: data.entite,
+            postesBilan: data.bilanSn.postes,
+            postesResultat: data.resSn.postes,
+            fluxTresorerie: data.tftSn.postes,
+            listeNotes: data.notesSn.listeNotes,
+            notesAnnexes: data.notesSn.notesAnnexes,
+            masquerRubriquesNulles: options.masquerRubriquesNulles,
+          });
+
+    const fileName = `Etats_Financiers_${data.systemeRetenu}_SYSCOHADA_${data.anneeN}.xlsx`;
+    return { buffer, fileName, systemeRetenu: data.systemeRetenu, annee: data.anneeN };
   }
 
   async getHistoriqueEtatsFinanciers(tenantId: string, exerciceId?: string) {

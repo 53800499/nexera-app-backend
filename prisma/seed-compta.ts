@@ -1,4 +1,10 @@
 import { PrismaClient } from '@prisma/client';
+import {
+  BILAN_ACTIF_MAPPINGS,
+  BILAN_PASSIF_MAPPINGS,
+  RESULTAT_MAPPINGS,
+  TFT_MAPPINGS,
+} from '../src/modules/comptabilite/etats-financiers/syscohada-mapping';
 
 export async function seedComptaData(prisma: PrismaClient, tenantId?: string) {
   console.log('--- SEEDING MODULE 3 COMPTABILITE (SYSCOHADA 2026) ---');
@@ -477,6 +483,154 @@ export async function seedComptaData(prisma: PrismaClient, tenantId?: string) {
       }
     }
   }
+
+  // 7. TABLES DE CORRESPONDANCE & MODÈLES OFFICIELS D'ÉTATS FINANCIERS (SN & SMT - EF-060..EF-064)
+  const upsertTemplateWithLignes = async (
+    systemeComptable: 'SN' | 'SMT',
+    typeEtat: 'BILAN' | 'RESULTAT' | 'TFT' | 'NOTE',
+    version: string,
+    mappingJson: Record<string, any>,
+    lignes: Array<{
+      referencePoste: string;
+      libellePoste: string;
+      comptesBruts?: string | null;
+      comptesAmortProv?: string | null;
+      signe: string;
+      ordreAffichage: number;
+    }>,
+  ) => {
+    let tpl = await (prisma as any).comptaFinancialStatementTemplate.findFirst({
+      where: { paysId: paysBenin.id, systemeComptable, typeEtat, version },
+    });
+
+    if (!tpl) {
+      tpl = await (prisma as any).comptaFinancialStatementTemplate.create({
+        data: {
+          paysId: paysBenin.id,
+          systemeComptable,
+          typeEtat,
+          version,
+          mappingJson,
+          dateDebutValidite: new Date('2018-01-01'),
+        },
+      });
+    } else {
+      await (prisma as any).comptaFinancialStatementTemplate.update({
+        where: { id: tpl.id },
+        data: { mappingJson },
+      });
+      await (prisma as any).comptaFinancialStatementTemplateLigne.deleteMany({
+        where: { templateId: tpl.id },
+      });
+    }
+
+    if (lignes.length > 0) {
+      await (prisma as any).comptaFinancialStatementTemplateLigne.createMany({
+        data: lignes.map((l) => ({
+          templateId: tpl.id,
+          referencePoste: l.referencePoste.slice(0, 10),
+          libellePoste: l.libellePoste.slice(0, 255),
+          comptesBruts: l.comptesBruts ? l.comptesBruts.slice(0, 255) : null,
+          comptesAmortProv: l.comptesAmortProv ? l.comptesAmortProv.slice(0, 255) : null,
+          signe: (l.signe === '-/+' ? '±' : l.signe || '+').slice(0, 1),
+          ordreAffichage: l.ordreAffichage,
+        })),
+      });
+    }
+  };
+
+  // SN - BILAN (TC_Bilan : 29 Actif + 28 Passif)
+  await upsertTemplateWithLignes(
+    'SN',
+    'BILAN',
+    '2018-REV',
+    { feuilleModele: 'BILAN', feuillesAssociees: ['BILAN', 'ACTIF', 'PASSIF', 'TC_Bilan'] },
+    [...BILAN_ACTIF_MAPPINGS, ...BILAN_PASSIF_MAPPINGS].map((m, idx) => ({
+      referencePoste: m.ref,
+      libellePoste: `[${m.section}] ${m.libelle}`,
+      comptesBruts: m.tcComptesBruts || m.brutPrefixes?.join(', ') || m.subtotalRefs?.join(' + ') || null,
+      comptesAmortProv: m.tcComptesAmort || m.amortPrefixes?.join(', ') || null,
+      signe: m.signe || '+',
+      ordreAffichage: idx + 1,
+    })),
+  );
+
+  // SN - RESULTAT (TC_Résultat : 42 rubriques TA..XI)
+  await upsertTemplateWithLignes(
+    'SN',
+    'RESULTAT',
+    '2018-REV',
+    { feuilleModele: 'RESULTAT', feuillesAssociees: ['RESULTAT', 'TC_Résultat'] },
+    RESULTAT_MAPPINGS.map((m, idx) => ({
+      referencePoste: m.code,
+      libellePoste: m.libelle,
+      comptesBruts: m.tcComptes || m.accountPrefixes?.join(', ') || m.formulaCodes?.map((f) => f.code).join(' + ') || null,
+      comptesAmortProv: null,
+      signe: m.signe,
+      ordreAffichage: idx + 1,
+    })),
+  );
+
+  // SN - TFT (26 rubriques ZA..ZH)
+  await upsertTemplateWithLignes(
+    'SN',
+    'TFT',
+    '2018-REV',
+    { feuilleModele: 'TFT', methode: 'FLUX_TRESORERIE_SYSCOHADA' },
+    TFT_MAPPINGS.map((m, idx) => ({
+      referencePoste: m.ref,
+      libellePoste: m.libelle,
+      comptesBruts: null,
+      comptesAmortProv: null,
+      signe: '=',
+      ordreAffichage: idx + 1,
+    })),
+  );
+
+  // SMT - BILAN (Actif + Passif simplifié)
+  await upsertTemplateWithLignes(
+    'SMT',
+    'BILAN',
+    '2018-SMT',
+    { feuilleModele: 'BILAN', systeme: 'SMT' },
+    [
+      { referencePoste: 'SMT_IMMO', libellePoste: '[ACTIF] Immobilisations', comptesBruts: '21, 22, 23, 24, 25, 26, 27', comptesAmortProv: '28, 29', signe: '+', ordreAffichage: 1 },
+      { referencePoste: 'SMT_STK', libellePoste: '[ACTIF] Stocks', comptesBruts: '31 à 38', comptesAmortProv: '39', signe: '+', ordreAffichage: 2 },
+      { referencePoste: 'SMT_CLI', libellePoste: '[ACTIF] Clients et débiteurs divers', comptesBruts: '409, 41, 42..47 (D)', comptesAmortProv: '490..497', signe: '+', ordreAffichage: 3 },
+      { referencePoste: 'SMT_CAI', libellePoste: '[ACTIF] Caisse', comptesBruts: '57', comptesAmortProv: null, signe: '+', ordreAffichage: 4 },
+      { referencePoste: 'SMT_BNQ', libellePoste: '[ACTIF] Banque (en + ou en -)', comptesBruts: '52, 53, 54, 58', comptesAmortProv: null, signe: '+', ordreAffichage: 5 },
+      { referencePoste: 'SMT_EXP', libellePoste: '[PASSIF] Compte exploitant', comptesBruts: '10, 11, 12, 14, 15', comptesAmortProv: null, signe: '+', ordreAffichage: 6 },
+      { referencePoste: 'SMT_RES', libellePoste: "[PASSIF] Résultat de l'exercice", comptesBruts: '13 (ou Résultat G)', comptesAmortProv: null, signe: '+', ordreAffichage: 7 },
+      { referencePoste: 'SMT_EMP', libellePoste: '[PASSIF] Emprunts', comptesBruts: '16, 17, 19', comptesAmortProv: null, signe: '+', ordreAffichage: 8 },
+      { referencePoste: 'SMT_FRN', libellePoste: '[PASSIF] Fournisseurs et créditeurs divers', comptesBruts: '40, 419, 42..47 (C)', comptesAmortProv: null, signe: '+', ordreAffichage: 9 },
+    ],
+  );
+
+  // SMT - RESULTAT (Recettes & Dépenses encaissées/décaissées + Variations)
+  await upsertTemplateWithLignes(
+    'SMT',
+    'RESULTAT',
+    '2018-SMT',
+    { feuilleModele: 'RESULTAT', systeme: 'SMT' },
+    [
+      { referencePoste: 'SMT_R1', libellePoste: 'Recettes sur ventes ou prestations de services', comptesBruts: '70', comptesAmortProv: null, signe: '+', ordreAffichage: 1 },
+      { referencePoste: 'SMT_R2', libellePoste: 'Autres recettes sur activités', comptesBruts: '71, 75, 77, 84', comptesAmortProv: null, signe: '+', ordreAffichage: 2 },
+      { referencePoste: 'SMT_A', libellePoste: 'TOTAL DES RECETTES SUR PRODUITS (A)', comptesBruts: 'SMT_R1 + SMT_R2', comptesAmortProv: null, signe: '=', ordreAffichage: 3 },
+      { referencePoste: 'SMT_D1', libellePoste: 'Dépenses sur achats', comptesBruts: '601, 602, 604, 605, 608', comptesAmortProv: null, signe: '-', ordreAffichage: 4 },
+      { referencePoste: 'SMT_D2', libellePoste: 'Dépenses sur loyers', comptesBruts: '622', comptesAmortProv: null, signe: '-', ordreAffichage: 5 },
+      { referencePoste: 'SMT_D3', libellePoste: 'Dépenses sur salaires', comptesBruts: '66', comptesAmortProv: null, signe: '-', ordreAffichage: 6 },
+      { referencePoste: 'SMT_D4', libellePoste: 'Dépenses sur impôts et taxes', comptesBruts: '64, 89', comptesAmortProv: null, signe: '-', ordreAffichage: 7 },
+      { referencePoste: 'SMT_D5', libellePoste: "Charges d'intérêts", comptesBruts: '67', comptesAmortProv: null, signe: '-', ordreAffichage: 8 },
+      { referencePoste: 'SMT_D6', libellePoste: 'Autres dépenses sur activités', comptesBruts: '61, 62 (sauf 622), 63, 65', comptesAmortProv: null, signe: '-', ordreAffichage: 9 },
+      { referencePoste: 'SMT_B', libellePoste: 'TOTAL DEPENSES SUR CHARGES (B)', comptesBruts: 'Somme D1..D6', comptesAmortProv: null, signe: '=', ordreAffichage: 10 },
+      { referencePoste: 'SMT_C', libellePoste: 'SOLDE : EXCEDENT (+) ou INSUFFISANCE (-) DE RECETTES (C = A - B)', comptesBruts: 'A - B', comptesAmortProv: null, signe: '=', ordreAffichage: 11 },
+      { referencePoste: 'SMT_VS', libellePoste: '- Variations des stocks N/N-1', comptesBruts: '603 / Delta 3x', comptesAmortProv: null, signe: '±', ordreAffichage: 12 },
+      { referencePoste: 'SMT_VC', libellePoste: '- Variations des créances N/N-1', comptesBruts: 'Delta 41 N/N-1', comptesAmortProv: null, signe: '±', ordreAffichage: 13 },
+      { referencePoste: 'SMT_VD', libellePoste: "+ Variations des dettes d'exploitation N/N-1", comptesBruts: 'Delta 40 N/N-1', comptesAmortProv: null, signe: '±', ordreAffichage: 14 },
+      { referencePoste: 'SMT_F', libellePoste: 'DOTATIONS AMORTISSEMENTS (F)', comptesBruts: '681', comptesAmortProv: null, signe: '-', ordreAffichage: 15 },
+      { referencePoste: 'SMT_G', libellePoste: 'RESULTAT EXERCICE (G = C - D + E - F)', comptesBruts: 'Résultat net SMT', comptesAmortProv: null, signe: '=', ordreAffichage: 16 },
+    ],
+  );
 
   console.log('✅ Module 3 Comptabilité seedé avec succès.');
 }
