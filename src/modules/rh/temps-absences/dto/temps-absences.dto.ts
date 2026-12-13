@@ -44,6 +44,49 @@ export class CreatePlanningHoraireDto {
   detailsGrilleJson?: any;
 }
 
+export class UpdatePlanningHoraireDto {
+  @ApiPropertyOptional()
+  @IsString()
+  @IsOptional()
+  code?: string;
+
+  @ApiPropertyOptional()
+  @IsString()
+  @IsOptional()
+  libelle?: string;
+
+  @ApiPropertyOptional({ enum: RhScheduleType })
+  @IsEnum(RhScheduleType)
+  @IsOptional()
+  typeAmenagement?: RhScheduleType;
+
+  @ApiPropertyOptional()
+  @IsNumber()
+  @IsOptional()
+  heuresHebdomadairesStandard?: number;
+
+  @ApiPropertyOptional()
+  @IsBoolean()
+  @IsOptional()
+  actif?: boolean;
+}
+
+export class AssignPlanningHoraireDto {
+  @ApiProperty({ type: [String] })
+  @IsNotEmpty()
+  employeIds: string[];
+
+  @ApiProperty({ example: '2026-06-01' })
+  @IsDateString()
+  @IsNotEmpty()
+  dateDebut: string;
+
+  @ApiPropertyOptional()
+  @IsDateString()
+  @IsOptional()
+  dateFin?: string;
+}
+
 export class CreateReleveTempsDto {
   @ApiProperty()
   @IsUUID()

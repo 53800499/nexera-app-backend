@@ -104,6 +104,85 @@ export class EmployesController {
     return this.employesService.getEspaceCollaborateur(req.user.sub, req.user.tenantId);
   }
 
+  @Post('import-batch/simulate')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Simuler et contrôler l’intégrité d’un import salariés (EF-054)' })
+  simulateImportBatch(
+    @Body() body: { rows: any[] },
+    @Request() req: { user: { tenantId: string } },
+  ) {
+    return this.employesService.simulateImportEmployesBatch(
+      Array.isArray(body?.rows) ? body.rows : [],
+      req.user.tenantId,
+    );
+  }
+
+  @Post('import-batch')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Importer en masse des fiches salariés (EF-005)' })
+  importBatch(
+    @Body() body: { rows: any[]; nomFichier?: string; connecteurId?: string },
+    @Request() req: { user: { sub: string; tenantId: string } },
+  ) {
+    return this.employesService.importEmployesBatch(
+      Array.isArray(body?.rows) ? body.rows : [],
+      req.user.tenantId,
+      req.user.sub,
+      body?.nomFichier,
+      body?.connecteurId,
+    );
+  }
+
+  @Post('export-log')
+  @Permissions('rh.read')
+  @ApiOperation({ summary: 'Journaliser un export RH (EF-053)' })
+  logExport(
+    @Body() body: { entiteCible: string; nomFichier: string; nombreLignes: number },
+    @Request() req: { user: { sub: string; tenantId: string } },
+  ) {
+    return this.employesService.logExportJob(req.user.tenantId, req.user.sub, body);
+  }
+
+  @Get('jobs/import-export')
+  @Permissions('rh.read')
+  @ApiOperation({ summary: 'Historique des jobs d’import/export RH' })
+  getImportExportJobs(@Request() req: { user: { tenantId: string } }) {
+    return this.employesService.getImportExportJobs(req.user.tenantId);
+  }
+
+  @Get('connecteurs')
+  @Permissions('rh.read')
+  @ApiOperation({ summary: 'Lister les connecteurs et mappings de champs RH (EF-052)' })
+  getConnecteurs(@Request() req: { user: { tenantId: string } }) {
+    return this.employesService.getConnecteurs(req.user.tenantId);
+  }
+
+  @Post('connecteurs')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Enregistrer un gabarit de mapping réutilisable (EF-052)' })
+  saveConnecteur(
+    @Body()
+    body: {
+      code: string;
+      libelle: string;
+      typeConnecteur?: 'CSV' | 'XLSX' | 'JSON' | 'XML' | 'DSN_LOCAL' | 'API_REST' | 'NOTES_FRAIS';
+      mappings: Array<{ champExterne: string; tableCible?: string; colonneCible: string; estObligatoire?: boolean }>;
+    },
+    @Request() req: { user: { tenantId: string } },
+  ) {
+    return this.employesService.saveConnecteur(body, req.user.tenantId);
+  }
+
+  @Delete('connecteurs/:id')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Supprimer un connecteur de mapping RH' })
+  deleteConnecteur(
+    @Param('id') id: string,
+    @Request() req: { user: { tenantId: string } },
+  ) {
+    return this.employesService.deleteConnecteur(id, req.user.tenantId);
+  }
+
   /**
    * Consulter la fiche 360° intégrale d'un salarié
    */

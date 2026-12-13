@@ -832,4 +832,139 @@ export class ReferentielService {
       orderBy: { ordreAffichage: 'asc' },
     });
   }
+
+  async createPublicHoliday(dto: {
+    paysCode?: string;
+    dateJour: string;
+    libelle: string;
+    estChomePaye?: boolean;
+    annee?: number;
+  }) {
+    const date = new Date(dto.dateJour);
+    const annee = dto.annee ?? date.getFullYear();
+    const paysCode = dto.paysCode || 'BJ';
+    return this.prisma.rhJourFerie.create({
+      data: {
+        paysCode,
+        dateJour: date,
+        libelle: dto.libelle.trim(),
+        estChomePaye: dto.estChomePaye ?? true,
+        annee,
+      },
+    });
+  }
+
+  async deletePublicHoliday(id: string) {
+    const found = await this.prisma.rhJourFerie.findUnique({ where: { id } });
+    if (!found) {
+      throw new NotFoundException(`Jour férié ${id} introuvable`);
+    }
+    return this.prisma.rhJourFerie.delete({ where: { id } });
+  }
+
+  async createLeaveType(dto: {
+    paysCode?: string;
+    code: string;
+    libelle: string;
+    categorieAbsence?: string;
+    deduitSoldeConge?: boolean;
+    estRemunere?: boolean;
+    tauxMaintienSalaire?: number;
+    dureeMaximaleJours?: number;
+    justificatifObligatoire?: boolean;
+  }) {
+    const paysCode = dto.paysCode || 'BJ';
+    return this.prisma.rhTypeAbsence.create({
+      data: {
+        paysCode,
+        code: dto.code.trim().toUpperCase(),
+        libelle: dto.libelle.trim(),
+        categorieAbsence: (dto.categorieAbsence as any) || 'CONGE_PAYE',
+        deduitSoldeConge: dto.deduitSoldeConge ?? true,
+        estRemunere: dto.estRemunere ?? true,
+        tauxMaintienSalaire: dto.tauxMaintienSalaire ?? 100,
+        dureeMaximaleJours: dto.dureeMaximaleJours ?? null,
+        justificatifObligatoire: dto.justificatifObligatoire ?? false,
+      },
+    });
+  }
+
+  async deleteLeaveType(id: string) {
+    const found = await this.prisma.rhTypeAbsence.findUnique({ where: { id } });
+    if (!found) {
+      throw new NotFoundException(`Type d'absence ${id} introuvable`);
+    }
+    return this.prisma.rhTypeAbsence.update({
+      where: { id },
+      data: { actif: false },
+    });
+  }
+
+  async createCollectiveAgreement(dto: {
+    paysCode?: string;
+    code: string;
+    libelle: string;
+    secteurActivite?: string;
+    dateSignature?: string;
+  }) {
+    return this.prisma.rhConventionCollective.create({
+      data: {
+        paysCode: dto.paysCode || 'BJ',
+        code: dto.code.trim().toUpperCase(),
+        libelle: dto.libelle.trim(),
+        secteurActivite: dto.secteurActivite?.trim() || null,
+        dateSignature: dto.dateSignature ? new Date(dto.dateSignature) : null,
+      },
+      include: { categories: { include: { grillesSalariales: true } } },
+    });
+  }
+
+  async createCategoryWithGrid(
+    conventionId: string,
+    dto: {
+      code: string;
+      libelle: string;
+      niveauEchelon?: string;
+      dureeHebdoLegale?: number;
+      dureeEssaiMaxMois?: number;
+      salaireMinimumMensuel: number;
+      tauxHoraireMinimum?: number;
+    },
+  ) {
+    const conv = await this.prisma.rhConventionCollective.findUnique({
+      where: { id: conventionId },
+    });
+    if (!conv) {
+      throw new NotFoundException(`Convention collective ${conventionId} introuvable`);
+    }
+    return this.prisma.rhCategorieProfessionnelle.create({
+      data: {
+        conventionCollectiveId: conventionId,
+        code: dto.code.trim().toUpperCase(),
+        libelle: dto.libelle.trim(),
+        niveauEchelon: dto.niveauEchelon?.trim() || null,
+        dureeHebdoLegale: dto.dureeHebdoLegale ?? 40,
+        dureeEssaiMaxMois: dto.dureeEssaiMaxMois ?? 1,
+        grillesSalariales: {
+          create: {
+            salaireMinimumMensuel: dto.salaireMinimumMensuel,
+            tauxHoraireMinimum: dto.tauxHoraireMinimum ?? null,
+            dateDebutValidite: new Date(),
+          },
+        },
+      },
+      include: { grillesSalariales: true },
+    });
+  }
+
+  async deleteCollectiveAgreement(id: string) {
+    const found = await this.prisma.rhConventionCollective.findUnique({ where: { id } });
+    if (!found) {
+      throw new NotFoundException(`Convention collective ${id} introuvable`);
+    }
+    return this.prisma.rhConventionCollective.update({
+      where: { id },
+      data: { actif: false },
+    });
+  }
 }

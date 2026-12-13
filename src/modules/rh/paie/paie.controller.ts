@@ -232,6 +232,26 @@ export class PaieController {
     return this.paieService.batchCreateElementsVariables(id, dto, req.user.tenantId, req.user.sub);
   }
 
+  @Get('cycles/:id/notes-frais')
+  @Permissions('rh.read')
+  @ApiOperation({ summary: 'Lister les remboursements Notes de Frais en attente d’intégration sur ce cycle (SFD §16.4)' })
+  getNotesFraisAIntegrer(
+    @Param('id') id: string,
+    @Request() req: { user: { tenantId: string } },
+  ) {
+    return this.paieService.getNotesFraisAIntegrer(id, req.user.tenantId);
+  }
+
+  @Post('cycles/:id/notes-frais/integrer')
+  @Permissions('rh.payroll.calculate')
+  @ApiOperation({ summary: 'Intégrer les Notes de Frais validées comme variables de paie non soumises à cotisation (SFD §16.4)' })
+  integrerNotesFraisCycle(
+    @Param('id') id: string,
+    @Request() req: { user: { sub: string; tenantId: string } },
+  ) {
+    return this.paieService.integrerNotesFraisCycle(id, req.user.tenantId, req.user.sub);
+  }
+
   // =========================================================================
   // MOTEUR DE CALCUL DE PAIE & VALIDATION
   // =========================================================================

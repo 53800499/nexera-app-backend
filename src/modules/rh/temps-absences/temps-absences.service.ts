@@ -3,10 +3,12 @@ import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { RhAuditService } from '../audit/rh-audit.service';
 import {
   AdjustSoldeCongeDto,
+  AssignPlanningHoraireDto,
   BatchReleveTempsDto,
   CreateAbsenceDto,
   CreatePlanningHoraireDto,
   CreateReleveTempsDto,
+  UpdatePlanningHoraireDto,
   ValidateAbsenceDto,
   ValidateReleveTempsDto,
 } from './dto/temps-absences.dto';
@@ -27,6 +29,15 @@ export class TempsAbsencesService {
       },
       include: {
         etablissement: true,
+        affectationsHoraires: {
+          where: { OR: [{ dateFin: null }, { dateFin: { gte: new Date() } }] },
+          include: {
+            employe: {
+              select: { id: true, matricule: true, nom: true, prenoms: true },
+            },
+          },
+          orderBy: { dateDebut: 'desc' },
+        },
         _count: { select: { affectationsHoraires: true } },
       },
       orderBy: { libelle: 'asc' },
@@ -45,6 +56,74 @@ export class TempsAbsencesService {
         detailsGrilleJson: dto.detailsGrilleJson ?? null,
       },
     });
+  }
+
+  async updatePlanning(id: string, dto: UpdatePlanningHoraireDto, tenantId: string) {
+    const existing = await this.prisma.rhPlanningHoraire.findFirst({
+      where: { id, tenantId },
+    });
+    if (!existing) throw new NotFoundException('Planning horaire introuvable');
+
+    return this.prisma.rhPlanningHoraire.update({
+      where: { id },
+      data: {
+        ...(dto.code !== undefined ? { code: dto.code } : {}),
+        ...(dto.libelle !== undefined ? { libelle: dto.libelle } : {}),
+        ...(dto.typeAmenagement !== undefined ? { typeAmenagement: dto.typeAmenagement } : {}),
+        ...(dto.heuresHebdomadairesStandard !== undefined
+          ? { heuresHebdomadairesStandard: dto.heuresHebdomadairesStandard }
+          : {}),
+        ...(dto.actif !== undefined ? { actif: dto.actif } : {}),
+      },
+    });
+  }
+
+  async assignPlanning(id: string, dto: AssignPlanningHoraireDto, tenantId: string) {
+    const planning = await this.prisma.rhPlanningHoraire.findFirst({
+      where: { id, tenantId },
+    });
+    if (!planning) throw new NotFoundException('Planning horaire introuvable');
+
+    const employeIds = Array.isArray(dto.employeIds) ? dto.employeIds.filter(Boolean) : [];
+    if (employeIds.length === 0) {
+      throw new BadRequestException('Veuillez sélectionner au moins un salarié.');
+    }
+
+    const validEmployes = await this.prisma.rhEmploye.findMany({
+      where: { id: { in: employeIds }, tenantId, isDeleted: false },
+      select: { id: true },
+    });
+    if (validEmployes.length === 0) {
+      throw new NotFoundException('Aucun salarié valide trouvé.');
+    }
+
+    const dateDebut = new Date(dto.dateDebut);
+    const dateFin = dto.dateFin ? new Date(dto.dateFin) : null;
+    const validIds = validEmployes.map((e) => e.id);
+
+    // Clôturer les affectations horaires ouvertes précédentes pour ces salariés
+    await this.prisma.rhEmployeAffectationHoraire.updateMany({
+      where: {
+        employeId: { in: validIds },
+        dateFin: null,
+      },
+      data: { dateFin: dateDebut },
+    });
+
+    const created = await Promise.all(
+      validIds.map((employeId) =>
+        this.prisma.rhEmployeAffectationHoraire.create({
+          data: {
+            employeId,
+            planningHoraireId: id,
+            dateDebut,
+            dateFin,
+          },
+        }),
+      ),
+    );
+
+    return { count: created.length, affectations: created };
   }
 
   // ---------------- RELEVÉS DE TEMPS / HEURES SUP ----------------

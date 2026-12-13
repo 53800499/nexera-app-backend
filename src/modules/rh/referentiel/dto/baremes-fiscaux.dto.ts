@@ -4,6 +4,8 @@ import {
   IsBoolean,
   IsDateString,
   IsEnum,
+  IsInt,
+  IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
@@ -579,4 +581,142 @@ export class SimulateurFiscalDto {
   @IsOptional()
   @IsNumber()
   tauxVps?: number;
+}
+
+export class CreateJourFerieDto {
+  @ApiPropertyOptional({ example: 'BJ', default: 'BJ' })
+  @IsOptional()
+  @IsString()
+  paysCode?: string;
+
+  @ApiProperty({ example: '2026-08-01' })
+  @IsDateString()
+  @IsNotEmpty()
+  dateJour: string;
+
+  @ApiProperty({ example: 'Fête Nationale du Bénin' })
+  @IsString()
+  @IsNotEmpty()
+  libelle: string;
+
+  @ApiPropertyOptional({ default: true })
+  @IsOptional()
+  @IsBoolean()
+  estChomePaye?: boolean;
+
+  @ApiPropertyOptional({ example: 2026 })
+  @IsOptional()
+  @IsInt()
+  annee?: number;
+}
+
+export class CreateTypeAbsenceDto {
+  @ApiPropertyOptional({ example: 'BJ', default: 'BJ' })
+  @IsOptional()
+  @IsString()
+  paysCode?: string;
+
+  @ApiProperty({ example: 'CONGE_ANNUEL' })
+  @IsString()
+  @IsNotEmpty()
+  code: string;
+
+  @ApiProperty({ example: 'Congés payés annuels' })
+  @IsString()
+  @IsNotEmpty()
+  libelle: string;
+
+  @ApiPropertyOptional({ example: 'CONGE_PAYE', default: 'CONGE_PAYE' })
+  @IsOptional()
+  @IsString()
+  categorieAbsence?: string;
+
+  @ApiPropertyOptional({ default: true })
+  @IsOptional()
+  @IsBoolean()
+  deduitSoldeConge?: boolean;
+
+  @ApiPropertyOptional({ default: true })
+  @IsOptional()
+  @IsBoolean()
+  estRemunere?: boolean;
+
+  @ApiPropertyOptional({ default: 100 })
+  @IsOptional()
+  @IsNumber()
+  tauxMaintienSalaire?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsInt()
+  dureeMaximaleJours?: number;
+
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  justificatifObligatoire?: boolean;
+}
+
+export class CreateConventionCollectiveDto {
+  @ApiPropertyOptional({ example: 'BJ', default: 'BJ' })
+  @IsOptional()
+  @IsString()
+  paysCode?: string;
+
+  @ApiProperty({ example: 'CCGT-BJ' })
+  @IsString()
+  @IsNotEmpty()
+  code: string;
+
+  @ApiProperty({ example: 'Convention Collective Générale du Travail du Bénin' })
+  @IsString()
+  @IsNotEmpty()
+  libelle: string;
+
+  @ApiPropertyOptional({ example: 'Tous secteurs privés et parapublics' })
+  @IsOptional()
+  @IsString()
+  secteurActivite?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsDateString()
+  dateSignature?: string;
+}
+
+export class CreateCategorieGrilleDto {
+  @ApiProperty({ example: 'CADRE-1' })
+  @IsString()
+  @IsNotEmpty()
+  code: string;
+
+  @ApiProperty({ example: 'Cadre de direction - Catégorie 1' })
+  @IsString()
+  @IsNotEmpty()
+  libelle: string;
+
+  @ApiPropertyOptional({ example: 'A1' })
+  @IsOptional()
+  @IsString()
+  niveauEchelon?: string;
+
+  @ApiPropertyOptional({ default: 40 })
+  @IsOptional()
+  @IsNumber()
+  dureeHebdoLegale?: number;
+
+  @ApiPropertyOptional({ default: 3 })
+  @IsOptional()
+  @IsInt()
+  dureeEssaiMaxMois?: number;
+
+  @ApiProperty({ example: 250000 })
+  @IsNumber()
+  @Min(0)
+  salaireMinimumMensuel: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  tauxHoraireMinimum?: number;
 }

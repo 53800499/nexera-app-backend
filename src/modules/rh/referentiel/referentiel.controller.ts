@@ -26,8 +26,12 @@ import {
   CreateAvantageNatureDto,
   CreateBaremeItsDto,
   CreateBaremeTrancheDto,
+  CreateCategorieGrilleDto,
+  CreateConventionCollectiveDto,
   CreateCountryParamDto,
+  CreateJourFerieDto,
   CreateSocialChargeDto,
+  CreateTypeAbsenceDto,
   DuplicateBaremeItsDto,
   ReplaceTranchesBatchDto,
   SimulateurFiscalDto,
@@ -433,5 +437,57 @@ export class ReferentielController {
   @ApiResponse({ status: 200, description: 'Rubriques de paie SYSCOHADA' })
   getPayrollRubrics(@Query('paysCode') paysCode = 'BJ') {
     return this.referentielService.getPayrollRubrics(paysCode);
+  }
+
+  @Post('jours-feries')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Ajouter un jour férié légal' })
+  createPublicHoliday(@Body() dto: CreateJourFerieDto) {
+    return this.referentielService.createPublicHoliday(dto);
+  }
+
+  @Delete('jours-feries/:id')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Supprimer un jour férié légal' })
+  deletePublicHoliday(@Param('id') id: string) {
+    return this.referentielService.deletePublicHoliday(id);
+  }
+
+  @Post('types-absence')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Créer un type d’absence ou de congé' })
+  createLeaveType(@Body() dto: CreateTypeAbsenceDto) {
+    return this.referentielService.createLeaveType(dto);
+  }
+
+  @Delete('types-absence/:id')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Désactiver un type d’absence' })
+  deleteLeaveType(@Param('id') id: string) {
+    return this.referentielService.deleteLeaveType(id);
+  }
+
+  @Post('conventions')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Créer une convention collective' })
+  createCollectiveAgreement(@Body() dto: CreateConventionCollectiveDto) {
+    return this.referentielService.createCollectiveAgreement(dto);
+  }
+
+  @Post('conventions/:id/categories')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Ajouter une catégorie professionnelle et sa grille salariale' })
+  createCategoryWithGrid(
+    @Param('id') id: string,
+    @Body() dto: CreateCategorieGrilleDto,
+  ) {
+    return this.referentielService.createCategoryWithGrid(id, dto);
+  }
+
+  @Delete('conventions/:id')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Désactiver une convention collective' })
+  deleteCollectiveAgreement(@Param('id') id: string) {
+    return this.referentielService.deleteCollectiveAgreement(id);
   }
 }

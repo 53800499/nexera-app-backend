@@ -176,7 +176,17 @@ export class PaieService {
       throw new NotFoundException(`Cycle de paie ${id} introuvable`);
     }
 
-    return cycle;
+    const remunerationsExceptionnelles =
+      await this.prisma.rhRemunerationExceptionnelle.findMany({
+        where: { cyclePaieId: id, tenantId },
+        include: { employe: true },
+        orderBy: { createdAt: 'desc' },
+      });
+
+    return {
+      ...cycle,
+      remunerationsExceptionnelles,
+    };
   }
 
   async openCycle(dto: OpenCyclePaieDto, tenantId: string) {
@@ -270,6 +280,143 @@ export class PaieService {
       results.push(res);
     }
     return { count: results.length, data: results };
+  }
+
+  // ---------------- CONNECTEUR NOTES DE FRAIS -> PAIE (SFD §16.4) ----------------
+  async getNotesFraisAIntegrer(cyclePaieId: string, tenantId: string) {
+    const cycle = await this.prisma.rhCyclePaie.findFirst({
+      where: { id: cyclePaieId, tenantId },
+    });
+    if (!cycle) throw new NotFoundException('Cycle de paie introuvable');
+
+    const demandes = await this.prisma.ndfRemboursementPaieTransmis.findMany({
+      where: {
+        statut: 'DEMANDE',
+        isDeleted: false,
+        remboursement: {
+          tenantId,
+          isDeleted: false,
+          modeRemboursement: 'INTEGRE_BULLETIN_PAIE',
+        },
+      },
+      include: {
+        remboursement: {
+          include: {
+            rapportFrais: {
+              include: {
+                employe: {
+                  select: { id: true, matricule: true, nom: true, prenoms: true },
+                },
+              },
+            },
+          },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return demandes.map((d) => ({
+      id: d.id,
+      remboursementId: d.ndfRemboursementId,
+      periodePaieCible: d.periodePaieCible,
+      montant: d.remboursement.montant,
+      rapportId: d.remboursement.ndfRapportFraisId,
+      numeroRapport: d.remboursement.rapportFrais?.numeroRapport,
+      objet: d.remboursement.rapportFrais?.objet,
+      employeId: d.remboursement.rapportFrais?.employeRefId,
+      employe: d.remboursement.rapportFrais?.employe,
+    }));
+  }
+
+  async integrerNotesFraisCycle(cyclePaieId: string, tenantId: string, userId?: string) {
+    const cycle = await this.prisma.rhCyclePaie.findFirst({
+      where: { id: cyclePaieId, tenantId },
+      include: { etablissement: true },
+    });
+    if (!cycle) throw new NotFoundException('Cycle de paie introuvable');
+    if (cycle.statut === 'CLOTURE' || cycle.statut === 'COMPTABILISE') {
+      throw new BadRequestException('Ce cycle de paie est clôturé et ne peut plus être modifié.');
+    }
+
+    const items = await this.getNotesFraisAIntegrer(cyclePaieId, tenantId);
+    if (items.length === 0) {
+      return { count: 0, totalMontant: 0, elements: [] };
+    }
+
+    const paysCode = cycle.etablissement?.paysCode || 'BJ';
+    let rubrique = await this.prisma.rhRubriquePaie.findFirst({
+      where: {
+        paysCode,
+        actif: true,
+        OR: [
+          { code: 'R250' },
+          { typeRubrique: 'INDEMNITE_NON_IMPOSABLE' },
+        ],
+      },
+      orderBy: { ordreAffichage: 'asc' },
+    });
+
+    if (!rubrique) {
+      rubrique = await this.prisma.rhRubriquePaie.create({
+        data: {
+          paysCode,
+          code: 'R250',
+          libelle: 'Remboursement Notes de Frais',
+          typeRubrique: 'INDEMNITE_NON_IMPOSABLE',
+          sensDefaut: 'GAIN',
+          assujettiIts: false,
+          assujettiCnss: false,
+          assujettiVps: false,
+          ordreAffichage: 58,
+          compteComptableCharge: '625100',
+        },
+      });
+    }
+
+    const elements: any[] = [];
+    let totalMontant = 0;
+
+    for (const item of items) {
+      if (!item.employeId || !item.montant || item.montant <= 0) continue;
+
+      const elem = await this.prisma.rhElementVariable.create({
+        data: {
+          tenantId,
+          cyclePaieId,
+          employeId: item.employeId,
+          rubriquePaieId: rubrique.id,
+          montant: item.montant,
+          commentaire: `Note de frais ${item.numeroRapport || ''} — ${item.objet || 'Remboursement'}`.trim(),
+          validePar: userId,
+        },
+      });
+
+      await this.prisma.ndfRemboursementPaieTransmis.update({
+        where: { id: item.id },
+        data: {
+          statut: 'INTEGRE_M4',
+          referenceElementVariableM4: elem.id,
+        },
+      });
+
+      elements.push(elem);
+      totalMontant += item.montant;
+    }
+
+    await this.auditService.log({
+      tenantId,
+      utilisateurId: userId,
+      entiteNom: 'rh_cycle_paie',
+      entiteId: cyclePaieId,
+      actionAudit: 'MODIFICATION',
+      champsModifiesJson: {
+        connecteur: 'NOTES_FRAIS',
+        nombreNotes: elements.length,
+        totalMontant,
+      },
+    });
+
+    return { count: elements.length, totalMontant, elements };
   }
 
   // ---------------- CALCUL DE PAIE EN MASSE OU INDIVIDUEL ----------------
@@ -412,6 +559,11 @@ export class PaieService {
       .filter((c) => c !== chargeRisqueAt)
       .reduce((sum, c) => sum + c.tauxPatronal, 0);
 
+    const plafondCnssMensuel =
+      socialCharges.find(
+        (c) => !c.code.includes('VPS') && !c.organismeCollecteur?.includes('DGI') && c.plafondMensuel && c.plafondMensuel > 0,
+      )?.plafondMensuel ?? null;
+
     // 3. Paramètres du pays (durée mensuelle légale)
     const countryParams = await this.prisma.rhParametrePays.findMany({
       where: { paysCode },
@@ -509,6 +661,7 @@ export class PaieService {
         tauxCnssSalarial: tauxCnssSal,
         tauxCnssPatronal: tauxCnssPatEmploye,
         tauxVpsPatronal: tauxVpsPat,
+        plafondCnssMensuel,
         brackets,
         rubriquesCatalogue,
         remunerationExceptionnelle: empExcep

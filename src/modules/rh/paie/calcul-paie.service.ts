@@ -55,6 +55,7 @@ export interface PayrollCalculationInput {
   tauxCnssSalarial: number;
   tauxCnssPatronal: number;
   tauxVpsPatronal: number;
+  plafondCnssMensuel?: number | null;
 
   // Barème progressif ITS obligatoire issu de la base
   brackets: ItsBracket[];
@@ -290,10 +291,14 @@ export class CalculPaieService {
     );
 
     // Assiettes fiscales et sociales
-    const totalAssietteCnss = this.round2(
+    const totalAssietteCnssBrut = this.round2(
       salaireBase + montantHeuresSup + primesBrutes + avantagesNature,
     );
-    const totalAssietteVps = totalAssietteCnss;
+    const totalAssietteCnss =
+      input.plafondCnssMensuel && input.plafondCnssMensuel > 0
+        ? this.round2(Math.min(totalAssietteCnssBrut, input.plafondCnssMensuel))
+        : totalAssietteCnssBrut;
+    const totalAssietteVps = totalAssietteCnssBrut;
 
     // Cotisations Sociales & Patronales (Taux issus de la DB)
     const tauxCnssSal = this.round2(input.tauxCnssSalarial);
@@ -309,7 +314,7 @@ export class CalculPaieService {
     const totalChargesPatronales = this.round2(montantCnssPatronale + montantVpsPatronale);
 
     // Net imposable
-    const netImposable = Math.max(0, this.round2(totalAssietteCnss - montantCnssSalariale));
+    const netImposable = Math.max(0, this.round2(totalAssietteCnssBrut - montantCnssSalariale));
     const totalAssietteIts = netImposable;
 
     // Calcul ITS selon le barème de la base

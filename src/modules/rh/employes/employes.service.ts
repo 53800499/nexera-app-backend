@@ -897,4 +897,310 @@ export class EmployesService {
       employe,
     };
   }
+
+  async simulateImportEmployesBatch(
+    rows: Array<{
+      nom: string;
+      prenoms: string;
+      matricule?: string;
+      emailProfessionnel?: string;
+      telephone1?: string;
+      numeroCnss?: string;
+      numeroIfu?: string;
+      sexe?: string;
+      dateEntreeEntreprise?: string;
+    }>,
+    tenantId: string,
+  ) {
+    const existing = await this.prisma.rhEmploye.findMany({
+      where: { tenantId, isDeleted: false },
+      select: { matricule: true, emailProfessionnel: true },
+    });
+    const existingMatricules = new Set(
+      existing.map((e) => (e.matricule || '').trim().toUpperCase()).filter(Boolean),
+    );
+    const seenMatricules = new Set<string>();
+    const anomalies: Array<{ ligne: number; matricule?: string; nomComplet?: string; erreur: string }> = [];
+    const preview: Array<any> = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const mat = row.matricule?.trim().toUpperCase() || '';
+      const errs: string[] = [];
+
+      if (!row.nom?.trim() || !row.prenoms?.trim()) {
+        errs.push('Nom et prénoms obligatoires');
+      }
+      if (mat) {
+        if (existingMatricules.has(mat)) {
+          errs.push(`Matricule ${mat} déjà existant en base`);
+        } else if (seenMatricules.has(mat)) {
+          errs.push(`Doublon du matricule ${mat} dans le fichier`);
+        }
+        seenMatricules.add(mat);
+      }
+      if (row.dateEntreeEntreprise) {
+        const d = new Date(row.dateEntreeEntreprise);
+        if (Number.isNaN(d.getTime())) {
+          errs.push(`Date d'entrée invalide (${row.dateEntreeEntreprise})`);
+        }
+      }
+
+      const erreur = errs.join(' ; ') || undefined;
+      if (erreur) {
+        anomalies.push({
+          ligne: i + 1,
+          matricule: mat || undefined,
+          nomComplet: `${row.nom || ''} ${row.prenoms || ''}`.trim() || undefined,
+          erreur,
+        });
+      }
+      preview.push({
+        ligne: i + 1,
+        matricule: mat || '(auto)',
+        nom: (row.nom || '').trim().toUpperCase(),
+        prenoms: (row.prenoms || '').trim(),
+        emailProfessionnel: row.emailProfessionnel?.trim() || '',
+        telephone1: row.telephone1?.trim() || '',
+        numeroCnss: row.numeroCnss?.trim() || '',
+        numeroIfu: row.numeroIfu?.trim() || '',
+        sexe: row.sexe === 'FEMME' || row.sexe === 'F' ? 'FEMME' : 'HOMME',
+        dateEntreeEntreprise: row.dateEntreeEntreprise || '',
+        valide: !erreur,
+        erreur,
+      });
+    }
+
+    return {
+      total: rows.length,
+      valides: rows.length - anomalies.length,
+      erreurs: anomalies.length,
+      anomalies,
+      preview,
+    };
+  }
+
+  async importEmployesBatch(
+    rows: Array<{
+      nom: string;
+      prenoms: string;
+      matricule?: string;
+      emailProfessionnel?: string;
+      telephone1?: string;
+      numeroCnss?: string;
+      numeroIfu?: string;
+      sexe?: string;
+      dateEntreeEntreprise?: string;
+    }>,
+    tenantId: string,
+    userId?: string,
+    nomFichier?: string,
+    connecteurId?: string,
+  ) {
+    const start = Date.now();
+    const errors: Array<{ ligne: number; erreur: string }> = [];
+    let successCount = 0;
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      try {
+        if (!row.nom?.trim() || !row.prenoms?.trim()) {
+          throw new BadRequestException('Nom et prénoms obligatoires');
+        }
+        const rawMat = row.matricule?.trim();
+        if (rawMat) {
+          const dup = await this.prisma.rhEmploye.findFirst({
+            where: { tenantId, matricule: rawMat, isDeleted: false },
+          });
+          if (dup) {
+            throw new BadRequestException(`Matricule ${rawMat} déjà existant`);
+          }
+        }
+        const matricule = rawMat || (await this.generateMatricule(tenantId));
+        const dateEntree = row.dateEntreeEntreprise
+          ? new Date(row.dateEntreeEntreprise)
+          : new Date();
+        if (Number.isNaN(dateEntree.getTime())) {
+          throw new BadRequestException(`Date d'entrée invalide`);
+        }
+        await this.prisma.rhEmploye.create({
+          data: {
+            tenantId,
+            matricule,
+            nom: row.nom.trim().toUpperCase(),
+            prenoms: row.prenoms.trim(),
+            emailProfessionnel: row.emailProfessionnel?.trim() || null,
+            telephone1: row.telephone1?.trim() || null,
+            numeroCnss: row.numeroCnss?.trim() || null,
+            numeroIfu: row.numeroIfu?.trim() || null,
+            sexe: (row.sexe === 'FEMME' || row.sexe === 'F' ? 'FEMME' : 'HOMME') as any,
+            dateEntreeEntreprise: dateEntree,
+            dateAnciennete: dateEntree,
+            statutEmploi: 'ACTIF',
+            createdBy: userId,
+          },
+        });
+        successCount++;
+      } catch (err: any) {
+        errors.push({
+          ligne: i + 1,
+          erreur: err?.message || 'Erreur insertion salarié',
+        });
+      }
+    }
+
+    const job = await this.prisma.rhJobImportExport.create({
+      data: {
+        tenantId,
+        connecteurId: connecteurId || null,
+        typeOperation: 'IMPORT',
+        entiteCible: 'rh_employe',
+        nomFichier: nomFichier || 'import_salaries.xlsx',
+        dureeMs: Date.now() - start,
+        nombreLignesTraitees: rows.length,
+        nombreSucces: successCount,
+        nombreErreurs: errors.length,
+        rapportErreursJson: errors.length > 0 ? errors : undefined,
+        statut:
+          errors.length === 0
+            ? 'SUCCES'
+            : successCount > 0
+            ? 'SUCCES_PARTIEL'
+            : 'ECHEC',
+        executePar: userId,
+      },
+    });
+
+    await this.auditService.log({
+      tenantId,
+      utilisateurId: userId,
+      entiteNom: 'rh_job_import_export',
+      entiteId: job.id,
+      actionAudit: 'CREATION',
+      champsModifiesJson: {
+        total: rows.length,
+        succes: successCount,
+        erreurs: errors.length,
+      },
+    });
+
+    return job;
+  }
+
+  async logExportJob(
+    tenantId: string,
+    userId: string | undefined,
+    payload: { entiteCible: string; nomFichier: string; nombreLignes: number },
+  ) {
+    const job = await this.prisma.rhJobImportExport.create({
+      data: {
+        tenantId,
+        typeOperation: 'EXPORT',
+        entiteCible: payload.entiteCible || 'rh_employe',
+        nomFichier: payload.nomFichier,
+        dureeMs: 10,
+        nombreLignesTraitees: payload.nombreLignes,
+        nombreSucces: payload.nombreLignes,
+        nombreErreurs: 0,
+        statut: 'SUCCES',
+        executePar: userId,
+      },
+    });
+
+    await this.auditService.log({
+      tenantId,
+      utilisateurId: userId,
+      entiteNom: 'rh_job_import_export',
+      entiteId: job.id,
+      actionAudit: 'EXPORT',
+      champsModifiesJson: payload,
+    });
+
+    return job;
+  }
+
+  async getImportExportJobs(tenantId: string) {
+    return this.prisma.rhJobImportExport.findMany({
+      where: { tenantId },
+      include: {
+        connecteur: { select: { id: true, code: true, libelle: true } },
+      },
+      orderBy: { dateExecution: 'desc' },
+      take: 40,
+    });
+  }
+
+  async getConnecteurs(tenantId: string) {
+    return this.prisma.rhConnecteurEchange.findMany({
+      where: { tenantId, actif: true },
+      include: { mappings: true },
+      orderBy: { libelle: 'asc' },
+    });
+  }
+
+  async saveConnecteur(
+    payload: {
+      code: string;
+      libelle: string;
+      typeConnecteur?: 'CSV' | 'XLSX' | 'JSON' | 'XML' | 'DSN_LOCAL' | 'API_REST' | 'NOTES_FRAIS';
+      mappings: Array<{ champExterne: string; tableCible?: string; colonneCible: string; estObligatoire?: boolean }>;
+    },
+    tenantId: string,
+  ) {
+    if (!payload.code?.trim() || !payload.libelle?.trim()) {
+      throw new BadRequestException('Code et libellé du connecteur requis.');
+    }
+    const code = payload.code.trim().toUpperCase();
+    const existing = await this.prisma.rhConnecteurEchange.findFirst({
+      where: { tenantId, code },
+    });
+
+    if (existing) {
+      await this.prisma.rhMappingChamp.deleteMany({ where: { connecteurId: existing.id } });
+      return this.prisma.rhConnecteurEchange.update({
+        where: { id: existing.id },
+        data: {
+          libelle: payload.libelle.trim(),
+          typeConnecteur: (payload.typeConnecteur || 'XLSX') as any,
+          actif: true,
+          mappings: {
+            create: (payload.mappings || []).map((m) => ({
+              champExterne: m.champExterne,
+              tableCible: m.tableCible || 'rh_employe',
+              colonneCible: m.colonneCible,
+              estObligatoire: Boolean(m.estObligatoire),
+            })),
+          },
+        },
+        include: { mappings: true },
+      });
+    }
+
+    return this.prisma.rhConnecteurEchange.create({
+      data: {
+        tenantId,
+        code,
+        libelle: payload.libelle.trim(),
+        typeConnecteur: (payload.typeConnecteur || 'XLSX') as any,
+        mappings: {
+          create: (payload.mappings || []).map((m) => ({
+            champExterne: m.champExterne,
+            tableCible: m.tableCible || 'rh_employe',
+            colonneCible: m.colonneCible,
+            estObligatoire: Boolean(m.estObligatoire),
+          })),
+        },
+      },
+      include: { mappings: true },
+    });
+  }
+
+  async deleteConnecteur(id: string, tenantId: string) {
+    const existing = await this.prisma.rhConnecteurEchange.findFirst({
+      where: { id, tenantId },
+    });
+    if (!existing) throw new NotFoundException('Connecteur introuvable');
+    await this.prisma.rhConnecteurEchange.delete({ where: { id } });
+    return { deleted: true };
+  }
 }

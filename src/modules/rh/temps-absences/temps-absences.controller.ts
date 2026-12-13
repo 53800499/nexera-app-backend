@@ -23,11 +23,13 @@ import { Permissions } from '../../../common/decorators/permissions.decorator';
 import { TempsAbsencesService } from './temps-absences.service';
 import {
   AdjustSoldeCongeDto,
+  AssignPlanningHoraireDto,
   BatchReleveTempsDto,
   CreateAbsenceDto,
   CreatePlanningHoraireDto,
   CreateReleveTempsDto,
   RecalculerSoldesDto,
+  UpdatePlanningHoraireDto,
   ValidateAbsenceDto,
   ValidateReleveTempsDto,
 } from './dto/temps-absences.dto';
@@ -82,6 +84,28 @@ export class TempsAbsencesController {
     @Request() req: { user: { tenantId: string } },
   ) {
     return this.tempsAbsencesService.createPlanning(dto, req.user.tenantId);
+  }
+
+  @Patch('plannings/:id')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Modifier ou activer/désactiver un planning horaire' })
+  updatePlanning(
+    @Param('id') id: string,
+    @Body() dto: UpdatePlanningHoraireDto,
+    @Request() req: { user: { tenantId: string } },
+  ) {
+    return this.tempsAbsencesService.updatePlanning(id, dto, req.user.tenantId);
+  }
+
+  @Post('plannings/:id/affecter')
+  @Permissions('manage:rh')
+  @ApiOperation({ summary: 'Affecter des salariés à un planning horaire' })
+  assignPlanning(
+    @Param('id') id: string,
+    @Body() dto: AssignPlanningHoraireDto,
+    @Request() req: { user: { tenantId: string } },
+  ) {
+    return this.tempsAbsencesService.assignPlanning(id, dto, req.user.tenantId);
   }
 
   // =========================================================================
