@@ -13,6 +13,30 @@ export class MoteurReglesService {
     private readonly auditService: AuditService,
   ) {}
 
+  private async assertRegleComptesImputables(tenantId: string, compteIds: Array<string | null | undefined>) {
+    const ids = [...new Set(compteIds.filter((id): id is string => Boolean(id)))];
+    if (ids.length === 0) return;
+    const actifs = await (this.prisma as any).comptaCompte.findMany({
+      where: { tenantId, statut: 'ACTIF' },
+      select: { id: true, numeroCompte: true, libelle: true },
+    });
+    const byId = new Map<string, any>(actifs.map((a: any) => [a.id, a]));
+    const nums: string[] = actifs.map((a: any) => String(a.numeroCompte || ''));
+    for (const id of ids) {
+      const c = byId.get(id);
+      if (!c) {
+        throw new BadRequestException('Un compte sélectionné dans la règle est introuvable ou inactif.');
+      }
+      const num = String(c.numeroCompte || '');
+      const hasChild = nums.some((o) => o !== num && o.length > num.length && o.startsWith(num));
+      if (num.length <= 2 || hasChild) {
+        throw new BadRequestException(
+          `On ne passe pas une écriture sur le compte de regroupement « ${num} — ${c.libelle} ».`,
+        );
+      }
+    }
+  }
+
   private formatRegle(r: any) {
     if (!r) return r;
     return {
@@ -59,6 +83,7 @@ export class MoteurReglesService {
    * Créer une règle de comptabilisation
    */
   async createRegle(tenantId: string, dto: any, userId: string) {
+    await this.assertRegleComptesImputables(tenantId, [dto.compteDebitId, dto.compteCreditId]);
     // Calculer niveau de spécificité (EF-027)
     let specificite = 0;
     if (dto.critereCategorieArticle) specificite++;
@@ -105,6 +130,8 @@ export class MoteurReglesService {
     if (!regle) {
       throw new NotFoundException('Règle de comptabilisation introuvable.');
     }
+
+    await this.assertRegleComptesImputables(tenantId, [dto.compteDebitId, dto.compteCreditId]);
 
     let specificite = 0;
     const cat = dto.critereCategorieArticle !== undefined ? dto.critereCategorieArticle : regle.critereCategorieArticle;
@@ -806,12 +833,29 @@ export class MoteurReglesService {
    * Résolution ou auto-création d'un compte SYSCOHADA (EF-027)
    */
   private async ensureCompte(tenantId: string, numero: string, defaultLibelle?: string) {
-    let compte = await (this.prisma as any).comptaCompte.findFirst({
-      where: { numeroCompte: numero, tenantId },
+    // Chercher d'abord les sous-comptes actifs imputables (on ne passe jamais d'écriture sur un compte de regroupement)
+    const candidats = await (this.prisma as any).comptaCompte.findMany({
+      where: {
+        tenantId,
+        statut: 'ACTIF',
+        numeroCompte: { startsWith: numero },
+      },
+      orderBy: { numeroCompte: 'asc' },
     });
 
+    let compte = candidats.find(
+      (c: any) =>
+        c.numeroCompte.length > 2 &&
+        !candidats.some(
+          (other: any) =>
+            other.numeroCompte !== c.numeroCompte &&
+            other.numeroCompte.length > c.numeroCompte.length &&
+            other.numeroCompte.startsWith(c.numeroCompte),
+        ),
+    );
+
     if (!compte && numero.length >= 3) {
-      compte = await (this.prisma as any).comptaCompte.findFirst({
+      const prefixMatches = await (this.prisma as any).comptaCompte.findMany({
         where: {
           tenantId,
           numeroCompte: { startsWith: numero.substring(0, 3) },
@@ -819,9 +863,20 @@ export class MoteurReglesService {
         },
         orderBy: { numeroCompte: 'asc' },
       });
+      compte = prefixMatches.find(
+        (c: any) =>
+          c.numeroCompte.length > 2 &&
+          !prefixMatches.some(
+            (other: any) =>
+              other.numeroCompte !== c.numeroCompte &&
+              other.numeroCompte.length > c.numeroCompte.length &&
+              other.numeroCompte.startsWith(c.numeroCompte),
+          ),
+      );
     }
 
     if (!compte) {
+      const safeNumero = numero.length <= 2 ? `${numero}1` : numero;
       const libelle = defaultLibelle || (
         numero.startsWith('411') ? 'Clients' :
         numero.startsWith('701') ? 'Ventes de marchandises / prestations de services' :
@@ -850,15 +905,15 @@ export class MoteurReglesService {
         compte = await (this.prisma as any).comptaCompte.create({
           data: {
             tenantId,
-            numeroCompte: numero,
+            numeroCompte: safeNumero,
             libelle,
-            classe: Number(numero[0]) || 4,
+            classe: Number(safeNumero[0]) || 4,
             statut: 'ACTIF',
           },
         });
       } catch {
         compte = await (this.prisma as any).comptaCompte.findFirst({
-          where: { numeroCompte: numero, tenantId },
+          where: { numeroCompte: safeNumero, tenantId },
         });
       }
     }

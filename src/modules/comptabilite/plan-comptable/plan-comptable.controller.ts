@@ -152,6 +152,15 @@ export class PlanComptableController {
     return this.service.importPlanComptable(tenantId, dto, userId);
   }
 
+  @Post('initialiser-defaut')
+  @Permissions('compta.write')
+  @ApiOperation({ summary: 'Initialiser le plan comptable SYSCOHADA par défaut issu du dossier doc' })
+  async initialiserPlanDefaut(@Request() req: any) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    const userId = req.user?.id || req.user?.userId || req.user?.sub;
+    return this.service.initialiserPlanDefaut(tenantId, userId);
+  }
+
   @Get('comptes/:id')
   @Permissions('compta.read')
   @ApiOperation({ summary: 'Détail d’un compte comptable' })

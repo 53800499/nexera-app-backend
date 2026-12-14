@@ -13,6 +13,7 @@ import {
   ImportPlanComptableDto,
   UpdateCompteDto,
 } from '../dto/compta.dto';
+import { DEFAULT_SYSCOHADA_PLAN_DOC } from './default-syscohada-plan';
 
 @Injectable()
 export class PlanComptableService {
@@ -20,6 +21,24 @@ export class PlanComptableService {
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
   ) {}
+
+  private computeRegroupementSet(activeNumeros: string[]): Set<string> {
+    const regroupements = new Set<string>();
+    for (const num of activeNumeros) {
+      if (!num) continue;
+      if (num.length <= 2) {
+        regroupements.add(num);
+        continue;
+      }
+      const hasChild = activeNumeros.some(
+        (other) => other !== num && other.length > num.length && other.startsWith(num),
+      );
+      if (hasChild) {
+        regroupements.add(num);
+      }
+    }
+    return regroupements;
+  }
 
   // ---------------- RÉFÉRENTIEL MODÈLE SYSCOHADA ----------------
 
@@ -50,68 +69,189 @@ export class PlanComptableService {
 
   async listComptes(tenantId: string, classe?: number, statut?: string, search?: string) {
     if (!tenantId) return [];
-    const comptes = await (this.prisma as any).comptaCompte.findMany({
-      where: {
-        tenantId,
-        ...(classe ? { classe } : {}),
-        ...(statut ? { statut } : {}),
-        ...(search
-          ? {
-              OR: [
-                { numeroCompte: { contains: search, mode: 'insensitive' } },
-                { libelle: { contains: search, mode: 'insensitive' } },
-              ],
-            }
-          : {}),
-      },
-      include: {
-        comptesAuxiliaires: {
-          where: { statut: 'ACTIF' },
-          orderBy: { numeroAuxiliaire: 'asc' },
+    const [comptes, actifs] = await Promise.all([
+      (this.prisma as any).comptaCompte.findMany({
+        where: {
+          tenantId,
+          ...(classe ? { classe } : {}),
+          ...(statut ? { statut } : {}),
+          ...(search
+            ? {
+                OR: [
+                  { numeroCompte: { contains: search, mode: 'insensitive' } },
+                  { libelle: { contains: search, mode: 'insensitive' } },
+                ],
+              }
+            : {}),
         },
-      },
-      orderBy: { numeroCompte: 'asc' },
-    });
+        include: {
+          comptesAuxiliaires: {
+            where: { statut: 'ACTIF' },
+            orderBy: { numeroAuxiliaire: 'asc' },
+          },
+        },
+        orderBy: { numeroCompte: 'asc' },
+      }),
+      (this.prisma as any).comptaCompte.findMany({
+        where: { tenantId, statut: 'ACTIF' },
+        select: { numeroCompte: true },
+      }),
+    ]);
 
-    return comptes.map((c: any) => ({
-      ...c,
-      numero: c.numeroCompte,
-      intitule: c.libelle,
-      actif: c.statut === 'ACTIF',
-      auxiliaires: (c.comptesAuxiliaires || []).map((a: any) => ({
-        ...a,
-        codeAuxiliaire: a.numeroAuxiliaire,
-        intitule: a.libelle,
-        actif: a.statut === 'ACTIF',
-      })),
-    }));
+    const regroupementSet = this.computeRegroupementSet(
+      actifs.map((a: any) => String(a.numeroCompte || '')),
+    );
+
+    return comptes.map((c: any) => {
+      const estRegroupement = regroupementSet.has(String(c.numeroCompte || ''));
+      return {
+        ...c,
+        numero: c.numeroCompte,
+        intitule: c.libelle,
+        actif: c.statut === 'ACTIF',
+        estRegroupement,
+        estImputable: !estRegroupement,
+        auxiliaires: (c.comptesAuxiliaires || []).map((a: any) => ({
+          ...a,
+          codeAuxiliaire: a.numeroAuxiliaire,
+          intitule: a.libelle,
+          actif: a.statut === 'ACTIF',
+        })),
+      };
+    });
   }
 
   async getCompteById(tenantId: string, id: string) {
     if (!id || id === 'auxiliaires' || id === 'modeles' || id === 'comptes') {
       throw new NotFoundException('Compte comptable introuvable.');
     }
-    const compte = await (this.prisma as any).comptaCompte.findFirst({
-      where: {
-        OR: [{ id }, { numeroCompte: id }],
-        tenantId,
-      },
-      include: { comptesAuxiliaires: true },
-    });
+    const [compte, actifs] = await Promise.all([
+      (this.prisma as any).comptaCompte.findFirst({
+        where: {
+          OR: [{ id }, { numeroCompte: id }],
+          tenantId,
+        },
+        include: { comptesAuxiliaires: true },
+      }),
+      (this.prisma as any).comptaCompte.findMany({
+        where: { tenantId, statut: 'ACTIF' },
+        select: { numeroCompte: true },
+      }),
+    ]);
     if (!compte) {
       throw new NotFoundException('Compte comptable introuvable.');
     }
+    const regroupementSet = this.computeRegroupementSet(
+      actifs.map((a: any) => String(a.numeroCompte || '')),
+    );
+    const estRegroupement = regroupementSet.has(String(compte.numeroCompte || ''));
     return {
       ...compte,
       numero: compte.numeroCompte,
       intitule: compte.libelle,
       actif: compte.statut === 'ACTIF',
+      estRegroupement,
+      estImputable: !estRegroupement,
       auxiliaires: (compte.comptesAuxiliaires || []).map((a: any) => ({
         ...a,
         codeAuxiliaire: a.numeroAuxiliaire,
         intitule: a.libelle,
         actif: a.statut === 'ACTIF',
       })),
+    };
+  }
+
+  // ---------------- INITIALISATION PAR DÉFAUT (NOUVELLE ENTREPRISE) ----------------
+
+  async initialiserPlanDefaut(tenantId: string, userId: string) {
+    if (!tenantId) {
+      throw new BadRequestException('Tenant introuvable pour cette session.');
+    }
+
+    const comptesData = DEFAULT_SYSCOHADA_PLAN_DOC.map((c) => ({
+      tenantId,
+      numeroCompte: c.numero,
+      libelle: c.libelle,
+      classe: c.classe,
+      statut: 'ACTIF',
+      mouvemente: false,
+      creePar: userId || 'SYSTEM',
+    }));
+
+    const res = await (this.prisma as any).comptaCompte.createMany({
+      data: comptesData,
+      skipDuplicates: true,
+    });
+
+    // Créer les journaux par défaut si le tenant n'en possède aucun
+    const nbJournaux = await (this.prisma as any).comptaJournal.count({
+      where: { tenantId },
+    });
+    if (nbJournaux === 0) {
+      const defaultJournals = [
+        { codeJournal: 'VE', libelle: 'Journal des Ventes', typeJournal: 'VENTES', journalSysteme: false, moduleSourceDefaut: 'M1' },
+        { codeJournal: 'AC', libelle: 'Journal des Achats', typeJournal: 'ACHATS', journalSysteme: false, moduleSourceDefaut: 'M1' },
+        { codeJournal: 'BQ', libelle: 'Journal de Banque', typeJournal: 'BANQUE', journalSysteme: false, moduleSourceDefaut: 'M1' },
+        { codeJournal: 'CAI', libelle: 'Journal de Caisse', typeJournal: 'CAISSE', journalSysteme: false, moduleSourceDefaut: 'M1' },
+        { codeJournal: 'OD', libelle: 'Journal des Opérations Diverses', typeJournal: 'OD', journalSysteme: true, moduleSourceDefaut: 'M3' },
+        { codeJournal: 'AN', libelle: 'Journal des À-Nouveaux', typeJournal: 'A_NOUVEAUX', journalSysteme: true, moduleSourceDefaut: 'M3' },
+        { codeJournal: 'PAIE', libelle: 'Journal des Salaires & Charges Sociales', typeJournal: 'PAIE', journalSysteme: false, moduleSourceDefaut: 'M4' },
+      ];
+      await (this.prisma as any).comptaJournal.createMany({
+        data: defaultJournals.map((j) => ({
+          tenantId,
+          ...j,
+          creePar: userId || 'SYSTEM',
+        })),
+        skipDuplicates: true,
+      });
+    }
+
+    // Créer l'exercice comptable courant si aucun exercice n'existe
+    const nbExercices = await (this.prisma as any).comptaExercice.count({
+      where: { tenantId },
+    });
+    if (nbExercices === 0) {
+      const annee = new Date().getFullYear();
+      const exercice = await (this.prisma as any).comptaExercice.create({
+        data: {
+          tenantId,
+          annee,
+          dateDebut: new Date(Date.UTC(annee, 0, 1)),
+          dateFin: new Date(Date.UTC(annee, 11, 31, 23, 59, 59)),
+          statut: 'OUVERT',
+          systemeComptable: 'SN',
+          creePar: userId || 'SYSTEM',
+        },
+      });
+      const moisLabels = Array.from({ length: 12 }, (_, idx) => {
+        const m = String(idx + 1).padStart(2, '0');
+        return {
+          exerciceId: exercice.id,
+          anneeMois: `${annee}-${m}`,
+          statut: 'OUVERTE',
+        };
+      });
+      await (this.prisma as any).comptaPeriode.createMany({
+        data: moisLabels,
+        skipDuplicates: true,
+      });
+    }
+
+    const totalComptes = await (this.prisma as any).comptaCompte.count({
+      where: { tenantId },
+    });
+
+    await this.auditService.tracer(tenantId, 'PLAN_COMPTABLE', 'INITIALISATION_PLAN_DEFAUT', userId || 'SYSTEM', {
+      entiteType: 'ComptaCompte',
+      detailsJson: { source: 'PLAN SYSCOHADA.XLS (doc)', crees: res?.count ?? 0, total: totalComptes },
+    }).catch(() => {});
+
+    return {
+      success: true,
+      crees: res?.count ?? 0,
+      total: totalComptes,
+      message: `Plan comptable SYSCOHADA par défaut initialisé (${totalComptes} comptes actifs).`,
     };
   }
 

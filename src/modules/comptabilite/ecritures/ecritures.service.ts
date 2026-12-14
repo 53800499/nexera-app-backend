@@ -15,6 +15,36 @@ export class EcrituresService {
     private readonly auditService: AuditService,
   ) {}
 
+  private async assertComptesImputables(tenantId: string, compteIds: string[]) {
+    const uniqueIds = [...new Set(compteIds.filter(Boolean))];
+    if (uniqueIds.length === 0) return;
+
+    const actifs = await (this.prisma as any).comptaCompte.findMany({
+      where: { tenantId, statut: 'ACTIF' },
+      select: { id: true, numeroCompte: true, libelle: true },
+    });
+    const byId = new Map<string, any>(actifs.map((a: any) => [a.id, a]));
+    const activeNums: string[] = actifs.map((a: any) => String(a.numeroCompte || ''));
+
+    for (const id of uniqueIds) {
+      const compte = byId.get(id);
+      if (!compte) {
+        throw new BadRequestException(
+          'Un compte sélectionné est introuvable ou inactif dans votre plan comptable.',
+        );
+      }
+      const num = String(compte.numeroCompte || '');
+      const hasChild = activeNums.some(
+        (other) => other !== num && other.length > num.length && other.startsWith(num),
+      );
+      if (num.length <= 2 || hasChild) {
+        throw new BadRequestException(
+          `On ne passe pas une écriture sur le compte de regroupement « ${num} — ${compte.libelle} ». Veuillez utiliser un compte imputable (sous-compte).`,
+        );
+      }
+    }
+  }
+
   private sanitizeReadableLibelle(text?: string | null): string {
     if (!text) return '';
     const eventMap: Record<string, string> = {
@@ -313,6 +343,11 @@ export class EcrituresService {
       );
     }
 
+    await this.assertComptesImputables(
+      tenantId,
+      lignesValides.map((l) => l.compteId),
+    );
+
     const statutInitial = dto.soumettreValidation ? 'EN_ATTENTE_VALIDATION' : 'BROUILLON';
     const refPiece = dto.refPiece ?? dto.pieceRef ?? null;
     const auteurId = userId || 'SYSTEM';
@@ -392,6 +427,11 @@ export class EcrituresService {
       if (Math.abs(totalDebit - totalCredit) > 0.01) {
         throw new BadRequestException('Lignes déséquilibrées.');
       }
+
+      await this.assertComptesImputables(
+        tenantId,
+        lignesValides.map((l) => l.compteId),
+      );
 
       await (this.prisma as any).comptaEcritureLigne.deleteMany({
         where: { ecritureId: id },
@@ -558,6 +598,11 @@ export class EcrituresService {
     if (!dto.lignes || dto.lignes.length < 2) {
       throw new BadRequestException('Un modèle de saisie doit comporter au moins 2 lignes.');
     }
+
+    await this.assertComptesImputables(
+      tenantId,
+      dto.lignes.map((l) => l.compteId),
+    );
 
     // EF-018 : vérifier l'équilibre si toutes les lignes sont à montant fixe
     const hasVariable = dto.lignes.some((l) => l.montantVariable || !l.montantFixe);

@@ -109,6 +109,31 @@ export class ValidationService {
       );
     }
 
+    // Bloquer la validation si une ligne pointe vers un compte de regroupement ou inactif
+    const actifs = await (this.prisma as any).comptaCompte.findMany({
+      where: { tenantId, statut: 'ACTIF' },
+      select: { id: true, numeroCompte: true, libelle: true },
+    });
+    const activeById = new Map<string, any>(actifs.map((a: any) => [a.id, a]));
+    const activeNums: string[] = actifs.map((a: any) => String(a.numeroCompte || ''));
+    for (const l of lignes) {
+      const c = activeById.get(l.compteId);
+      if (!c) {
+        throw new BadRequestException(
+          'Impossible de valider : un compte utilisé est inactif ou supprimé.',
+        );
+      }
+      const num = String(c.numeroCompte || '');
+      const hasChild = activeNums.some(
+        (other) => other !== num && other.length > num.length && other.startsWith(num),
+      );
+      if (num.length <= 2 || hasChild) {
+        throw new BadRequestException(
+          `On ne passe pas une écriture sur le compte de regroupement « ${num} — ${c.libelle} ».`,
+        );
+      }
+    }
+
     // Décision = VALIDEE
     // 1. Attribution du numéro séquentiel définitif (format: [CODE_JOURNAL]-[ANNEE]-[NUM_SEQ_5_DIGITS])
     const annee = new Date(ecriture.dateEcriture).getFullYear();
