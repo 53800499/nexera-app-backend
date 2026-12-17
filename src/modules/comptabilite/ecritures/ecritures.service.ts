@@ -425,7 +425,9 @@ export class EcrituresService {
         totalCredit += Number(l.montantCredit || 0);
       }
       if (Math.abs(totalDebit - totalCredit) > 0.01) {
-        throw new BadRequestException('Lignes déséquilibrées.');
+        throw new BadRequestException(
+          `Lignes déséquilibrées (Total Débit ${totalDebit.toFixed(2)} ≠ Total Crédit ${totalCredit.toFixed(2)}). Ajustez les montants pour obtenir un écart nul.`,
+        );
       }
 
       await this.assertComptesImputables(
@@ -497,7 +499,9 @@ export class EcrituresService {
     const ecriture = await this.getEcritureById(tenantId, id);
 
     if (ecriture.statut !== 'BROUILLON' && ecriture.statut !== 'REJETEE') {
-      throw new BadRequestException('Seule une écriture en brouillon ou rejetée peut être soumise à validation.');
+      throw new BadRequestException(
+        'Seule une écriture en brouillon ou rejetée peut être soumise à validation. Pour une écriture déjà validée, utilisez la contre-passation (extourne).',
+      );
     }
 
     return (this.prisma as any).comptaEcriture.update({
@@ -681,7 +685,9 @@ export class EcrituresService {
 
     const journalId = dto.journalId || modele.journalDefautId;
     if (!journalId) {
-      throw new BadRequestException('Aucun journal cible défini pour ce modèle.');
+      throw new BadRequestException(
+        'Aucun journal cible défini pour ce modèle. Sélectionnez un journal dans le formulaire ou configurez le journal par défaut du modèle.',
+      );
     }
 
     const montantsMap = new Map<number, { montant: number; libelleLigne?: string }>();
