@@ -88,6 +88,37 @@ export class CabinetService {
     return cabinet.id;
   }
 
+  async lookupAccessByInviteCode(companyTenantId: string, rawCode: string) {
+    const cleaned = (rawCode || '').trim();
+    if (cleaned.length < 6) {
+      return { found: false, alreadyAuthorized: false, permissions: [] as string[] };
+    }
+    const inviteCode = normalizeCabinetInviteCode(cleaned);
+    const cabinet = await this.prisma.tenant.findFirst({
+      where: { cabinetInviteCode: inviteCode, type: TenantType.cabinet },
+      select: { id: true, name: true },
+    });
+    if (!cabinet) {
+      return { found: false, alreadyAuthorized: false, permissions: [] as string[] };
+    }
+
+    const link = await this.prisma.cabinetCompanyAccess.findUnique({
+      where: {
+        cabinetTenantId_companyTenantId: {
+          cabinetTenantId: cabinet.id,
+          companyTenantId,
+        },
+      },
+    });
+
+    return {
+      found: true,
+      cabinetName: cabinet.name,
+      alreadyAuthorized: Boolean(link),
+      permissions: link ? normalizeCabinetLinkPermissions(link.permissions) : [],
+    };
+  }
+
   async grantAccessFromDto(
     dto: CabinetAccessDto,
     companyTenantId: string,

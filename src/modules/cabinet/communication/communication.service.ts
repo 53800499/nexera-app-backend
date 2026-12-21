@@ -332,4 +332,81 @@ export class CommunicationService {
       orderBy: { dateDepot: 'desc' },
     });
   }
+
+  async listMessagesPourEntreprise(companyTenantId: string) {
+    const mandats = await this.prisma.cabinetClientMandat.findMany({
+      where: { clientTenantId: companyTenantId, isDeleted: false },
+      select: {
+        id: true,
+        typeMandat: true,
+        cabinetEntite: { select: { id: true, raisonSociale: true } },
+      },
+    });
+
+    const mandatIds = mandats.map((m) => m.id);
+    if (mandatIds.length === 0) {
+      return { mandats: [], messages: [] };
+    }
+
+    const messages = await this.prisma.cabinetMessage.findMany({
+      where: {
+        cabinetClientMandatId: { in: mandatIds },
+        isDeleted: false,
+      },
+      orderBy: { dateEnvoi: 'asc' },
+      take: 100,
+    });
+
+    return { mandats, messages };
+  }
+
+  async sendMessageEntreprise(
+    companyTenantId: string,
+    userId: string | null,
+    body: { mandatId?: string; contenu: string },
+  ) {
+    const contenu = body?.contenu?.trim();
+    if (!contenu) {
+      throw new BadRequestException('Veuillez saisir un message avant de l’envoyer.');
+    }
+
+    const mandat = await this.prisma.cabinetClientMandat.findFirst({
+      where: {
+        ...(body.mandatId ? { id: body.mandatId } : {}),
+        clientTenantId: companyTenantId,
+        isDeleted: false,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (!mandat) {
+      throw new NotFoundException(
+        'Aucun mandat cabinet actif trouvé pour votre entreprise.',
+      );
+    }
+
+    const user = userId
+      ? await this.prisma.user
+          .findUnique({
+            where: { id: userId },
+            select: { firstName: true, lastName: true, email: true },
+          })
+          .catch(() => null)
+      : null;
+
+    const auteurNom =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
+      user?.email ||
+      'Entreprise cliente';
+
+    return this.prisma.cabinetMessage.create({
+      data: {
+        cabinetClientMandatId: mandat.id,
+        auteurType: CabinetAuteurMessage.CONTACT_CLIENT,
+        auteurId: userId || companyTenantId,
+        auteurNom,
+        contenu,
+      },
+    });
+  }
 }

@@ -93,6 +93,13 @@ export class MissionsController {
     return this.missionsService.createEcheance(req.user.tenantId, dto);
   }
 
+  @Post('calendrier-consolide/synchroniser')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Synchroniser automatiquement les échéances fiscales réelles des dossiers clients' })
+  synchroniserEcheances(@Request() req: { user: { tenantId: string } }) {
+    return this.missionsService.synchroniserEcheancesClients(req.user.tenantId);
+  }
+
   @Patch('calendrier-consolide/:id')
   @Permissions('cabinet.read')
   @ApiParam({ name: 'id', format: 'uuid' })

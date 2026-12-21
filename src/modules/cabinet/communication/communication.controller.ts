@@ -179,4 +179,23 @@ export class CompanyCabinetCommunicationController {
   listDocuments(@Request() req: { user: { tenantId: string } }) {
     return this.communicationService.listDocumentsPourEntreprise(req.user.tenantId);
   }
+
+  @Get('messages')
+  @ApiOperation({ summary: 'Lister le fil de messagerie entre l’entreprise et son cabinet' })
+  listMessages(@Request() req: { user: { tenantId: string } }) {
+    return this.communicationService.listMessagesPourEntreprise(req.user.tenantId);
+  }
+
+  @Post('messages')
+  @ApiOperation({ summary: 'Envoyer un message au cabinet comptable' })
+  sendMessage(
+    @Request() req: { user: { tenantId: string; id?: string; sub?: string } },
+    @Body() body: { mandatId?: string; contenu: string },
+  ) {
+    return this.communicationService.sendMessageEntreprise(
+      req.user.tenantId,
+      req.user.sub || req.user.id || null,
+      body,
+    );
+  }
 }

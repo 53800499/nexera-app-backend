@@ -103,17 +103,28 @@ export class PlatformOpsService {
 
     const hasBrevoKey = Boolean(process.env.BREVO_API_KEY || process.env.SMTP_USER);
 
+    const dbUrl = process.env.DATABASE_URL || '';
+    let dbEndpointLabel = 'PostgreSQL (configuré via DATABASE_URL)';
+    try {
+      if (dbUrl) {
+        const parsed = new URL(dbUrl);
+        dbEndpointLabel = `${parsed.hostname.replace(/^[^.]+/, '***')}:${parsed.port || '5432'}`;
+      }
+    } catch {
+      // ignore URL parse error
+    }
+
     return [
       {
         id: 'srv-db',
-        name: 'Base de données PostgreSQL (Neon Serverless)',
-        service: 'Base de données PostgreSQL (Neon Serverless)',
+        name: 'Base de données PostgreSQL',
+        service: 'Base de données PostgreSQL',
         category: 'DATABASE',
         status: dbStatus === 'ONLINE' ? 'OPERATIONAL' : 'OUTAGE',
         latencyMs: dbLatencyMs,
-        endpoint: 'ep-young-sound-aytvdz7o.c-5.us-east-2.aws.neon.tech:5432',
+        endpoint: dbEndpointLabel,
         checkedAt: new Date().toISOString(),
-        details: 'Pooler SSL libpq actif • Multi-tenant RLS activé',
+        details: 'Connexion SSL active • Isolation multi-tenant',
       },
       {
         id: 'srv-email',
@@ -157,53 +168,39 @@ export class PlatformOpsService {
   // 3. SUIVI & DÉCLENCHEMENT DES SAUVEGARDES
   // -------------------------------------------------------------
   async getBackups() {
-    const lastBackupSetting = await (this.prisma as any).platformSetting.findUnique({
-      where: { key: 'backup_last_timestamp' },
-    });
-    const lastBackupStatus = await (this.prisma as any).platformSetting.findUnique({
-      where: { key: 'backup_last_status' },
-    });
+    const [lastBackupSetting, lastBackupStatus, auditBackups] = await Promise.all([
+      (this.prisma as any).platformSetting.findUnique({
+        where: { key: 'backup_last_timestamp' },
+      }),
+      (this.prisma as any).platformSetting.findUnique({
+        where: { key: 'backup_last_status' },
+      }),
+      (this.prisma as any).platformAuditLog
+        .findMany({
+          where: { action: 'BACKUP_TRIGGERED' },
+          orderBy: { createdAt: 'desc' },
+          take: 10,
+        })
+        .catch(() => []),
+    ]);
 
-    const now = new Date();
-    const lastDate = lastBackupSetting?.value
-      ? new Date(lastBackupSetting.value)
-      : new Date(now.getTime() - 2 * 3600 * 1000);
+    const history = (auditBackups || []).map((log: any) => ({
+      id: log.targetId || log.id,
+      timestamp: new Date(log.createdAt).toISOString(),
+      createdAt: new Date(log.createdAt).toISOString(),
+      status: 'SUCCESS',
+      type: 'MANUAL_SNAPSHOT',
+      sizeMb: log.metadata?.sizeMb ?? null,
+      triggeredBy: log.actorEmail || 'Super Administrateur',
+    }));
 
     return {
-      lastBackupAt: lastDate.toISOString(),
-      lastStatus: lastBackupStatus?.value || 'SUCCESS',
+      lastBackupAt: lastBackupSetting?.value || history[0]?.createdAt || null,
+      lastStatus: lastBackupStatus?.value || (history.length > 0 ? 'SUCCESS' : 'AUCUNE_SAUVEGARDE'),
       type: 'LOGICAL_SNAPSHOT_POSTGRESQL',
       retentionDays: 30,
-      backupLocation: 'Stockage chiffré AWS S3 Cold Storage (Région eu-west-3)',
-      history: [
-        {
-          id: 'snap-001',
-          timestamp: lastDate.toISOString(),
-          createdAt: lastDate.toISOString(),
-          status: 'SUCCESS',
-          type: 'AUTOMATIC_SNAPSHOT',
-          sizeMb: 42.6,
-          triggeredBy: 'Planificateur Automatique',
-        },
-        {
-          id: 'snap-002',
-          timestamp: new Date(lastDate.getTime() - 24 * 3600 * 1000).toISOString(),
-          createdAt: new Date(lastDate.getTime() - 24 * 3600 * 1000).toISOString(),
-          status: 'SUCCESS',
-          type: 'AUTOMATIC_SNAPSHOT',
-          sizeMb: 41.8,
-          triggeredBy: 'Planificateur Automatique',
-        },
-        {
-          id: 'snap-003',
-          timestamp: new Date(lastDate.getTime() - 48 * 3600 * 1000).toISOString(),
-          createdAt: new Date(lastDate.getTime() - 48 * 3600 * 1000).toISOString(),
-          status: 'SUCCESS',
-          type: 'AUTOMATIC_SNAPSHOT',
-          sizeMb: 40.9,
-          triggeredBy: 'Planificateur Automatique',
-        },
-      ],
+      backupLocation: 'Stockage sauvegardes PostgreSQL (hébergeur DB)',
+      history,
     };
   }
 

@@ -394,4 +394,84 @@ export class MissionsService {
       },
     });
   }
+
+  /**
+   * Synchronise les échéances fiscales réelles (taxEcheance) de tous les dossiers clients
+   * liés par mandat au cabinet, sans créer de doublons (dédoublonnage via referenceEcheanceM7).
+   */
+  async synchroniserEcheancesClients(cabinetTenantId: string) {
+    const entite = await this.getOrCreateCabinetEntite(cabinetTenantId);
+
+    const mandats = await this.prisma.cabinetClientMandat.findMany({
+      where: { cabinetEntiteId: entite.id, isDeleted: false },
+      select: { id: true, clientTenantId: true },
+    });
+
+    if (mandats.length === 0) {
+      return {
+        message: 'Aucun mandat client actif à synchroniser.',
+        synchronisees: 0,
+        totalClients: 0,
+      };
+    }
+
+    let synchronisees = 0;
+    const now = new Date();
+
+    for (const mandat of mandats) {
+      const contribuable = await (this.prisma as any).taxContribuable
+        .findFirst({ where: { tenantId: mandat.clientTenantId } })
+        .catch(() => null);
+      if (!contribuable) continue;
+
+      const taxEcheances = await (this.prisma as any).taxEcheance
+        .findMany({
+          where: { taxContribuableId: contribuable.id },
+          include: { taxType: true },
+          orderBy: { dateLimite: 'asc' },
+          take: 50,
+        })
+        .catch(() => []);
+
+      for (const te of taxEcheances || []) {
+        const existing = await this.prisma.cabinetEcheanceConsolidee.findFirst({
+          where: {
+            cabinetClientMandatId: mandat.id,
+            referenceEcheanceM7: te.id,
+            isDeleted: false,
+          },
+        });
+        if (existing) continue;
+
+        const dateLim = new Date(te.dateLimite);
+        const taxLabel = te.taxType?.libelle || te.taxType?.code || 'Obligation fiscale';
+        const statut =
+          te.statut === 'PAYEE' || te.statut === 'DECLAREE'
+            ? 'TRAITEE'
+            : dateLim < now
+              ? 'EN_RETARD'
+              : 'A_VENIR';
+
+        await this.prisma.cabinetEcheanceConsolidee.create({
+          data: {
+            cabinetClientMandatId: mandat.id,
+            libelle: `${taxLabel}${te.montantEstime ? ` (${Number(te.montantEstime).toLocaleString('fr-FR')} FCFA)` : ''}`,
+            dateLimite: dateLim,
+            referenceEcheanceM7: te.id,
+            statut: statut as any,
+          },
+        });
+        synchronisees++;
+      }
+    }
+
+    return {
+      message:
+        synchronisees > 0
+          ? `${synchronisees} nouvelle(s) échéance(s) fiscale(s) synchronisée(s) depuis ${mandats.length} dossier(s).`
+          : 'Toutes les échéances fiscales des dossiers clients sont déjà à jour.',
+      synchronisees,
+      totalClients: mandats.length,
+    };
+  }
 }

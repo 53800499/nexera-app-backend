@@ -341,6 +341,22 @@ export class CabinetAccessController {
     return this.cabinetService.listAuthorizedCabinets(req.user.tenantId);
   }
 
+  @Get('access/lookup')
+  @Permissions('settings.read', 'manage:settings')
+  @ApiOperation({
+    summary: 'Identifier un cabinet via son code d’invitation et récupérer ses droits déjà actifs',
+  })
+  @ApiQuery({ name: 'inviteCode', required: true })
+  lookupAccessByInviteCode(
+    @Request() req: { user: { tenantId: string } },
+    @Query('inviteCode') inviteCode: string,
+  ) {
+    return this.cabinetService.lookupAccessByInviteCode(
+      req.user.tenantId,
+      inviteCode || '',
+    );
+  }
+
   @Post('access')
   @Permissions('manage:settings')
   @ApiOperation({
