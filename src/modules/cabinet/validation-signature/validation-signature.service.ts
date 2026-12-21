@@ -139,10 +139,21 @@ export class ValidationSignatureService {
     });
   }
 
-  // DÉCISIONS DE VALIDATION
-  async listValidationsByObjet(objetType: string, objetId: string) {
+  // DÉCISIONS DE VALIDATION (isolées par cabinetEntiteId)
+  async listValidationsByObjet(
+    cabinetTenantId: string,
+    objetType: string,
+    objetId: string,
+  ) {
+    const entite = await this.getOrCreateCabinetEntite(cabinetTenantId);
+
     return this.prisma.cabinetValidation.findMany({
-      where: { objetType, objetId, isDeleted: false },
+      where: {
+        objetType,
+        objetId,
+        isDeleted: false,
+        circuitValidation: { cabinetEntiteId: entite.id },
+      },
       include: {
         collaborateur: {
           include: { role: true },
@@ -192,19 +203,80 @@ export class ValidationSignatureService {
       },
     });
 
+    // Propagation métier : visa APPROUVE sur une Liasse Fiscale -> mise à jour dans Fiscalité
+    let liasseSynchronisee = false;
+    if (
+      dto.decision === CabinetDecisionValidation.APPROUVE &&
+      dto.objetType === 'tax_liasse_fiscale'
+    ) {
+      try {
+        const liasse = await (this.prisma as any).taxLiasseFiscale.findUnique({
+          where: { id: dto.objetId },
+          include: { exerciceFiscal: { include: { contribuable: true } } },
+        });
+        const clientTenantId = liasse?.exerciceFiscal?.contribuable?.tenantId;
+        if (liasse && clientTenantId) {
+          const [mandatActif, accesActif] = await Promise.all([
+            this.prisma.cabinetClientMandat.findFirst({
+              where: {
+                cabinetEntiteId: entite.id,
+                clientTenantId,
+                isDeleted: false,
+              },
+            }),
+            (this.prisma as any).cabinetAccess
+              ?.findFirst({
+                where: {
+                  cabinetTenantId,
+                  companyTenantId: clientTenantId,
+                },
+              })
+              .catch(() => null),
+          ]);
+
+          if (mandatActif || accesActif) {
+            await (this.prisma as any).taxLiasseFiscale.update({
+              where: { id: liasse.id },
+              data: {
+                valideParCabinet: true,
+                statut: 'VALIDEE',
+              },
+            });
+            liasseSynchronisee = true;
+          }
+        }
+      } catch {
+        // Ne pas bloquer la décision cabinet si l'objetId est une référence libre
+      }
+    }
+
     return {
       message:
         dto.decision === CabinetDecisionValidation.APPROUVE
-          ? 'Étape validée avec succès.'
+          ? liasseSynchronisee
+            ? 'Étape validée et visa propagé sur la liasse fiscale du client.'
+            : 'Étape validée avec succès.'
           : 'Décision enregistrée.',
       validation,
+      liasseSynchronisee,
     };
   }
 
-  // SIGNATURE ÉLECTRONIQUE
-  async listSignaturesByObjet(objetType: string, objetId: string) {
+  // SIGNATURE ÉLECTRONIQUE (isolée par cabinetEntiteId)
+  async listSignaturesByObjet(
+    cabinetTenantId: string,
+    objetType: string,
+    objetId: string,
+  ) {
+    const entite = await this.getOrCreateCabinetEntite(cabinetTenantId);
+
     return this.prisma.cabinetSignatureElectronique.findMany({
-      where: { objetType, objetId, isDeleted: false },
+      where: {
+        objetType,
+        objetId,
+        isDeleted: false,
+        signataireCollaborateur: { cabinetEntiteId: entite.id },
+      },
       include: {
         signataireCollaborateur: { include: { role: true } },
         signataireClientContact: true,

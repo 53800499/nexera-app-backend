@@ -62,10 +62,12 @@ export class ValidationSignatureController {
   @ApiParam({ name: 'objetId', description: "Identifiant ou référence de l'objet métier" })
   @ApiOperation({ summary: 'Obtenir l’historique des visas et validations d’un objet' })
   getValidationsByObjet(
+    @Request() req: { user: { tenantId: string } },
     @Param('objetType') objetType: string,
     @Param('objetId') objetId: string,
   ) {
     return this.validationSignatureService.listValidationsByObjet(
+      req.user.tenantId,
       objetType,
       objetId,
     );
@@ -91,10 +93,12 @@ export class ValidationSignatureController {
   @ApiParam({ name: 'objetId', description: "Identifiant ou référence de l'objet métier" })
   @ApiOperation({ summary: 'Lister les signatures électroniques apposées sur un objet' })
   getSignaturesByObjet(
+    @Request() req: { user: { tenantId: string } },
     @Param('objetType') objetType: string,
     @Param('objetId') objetId: string,
   ) {
     return this.validationSignatureService.listSignaturesByObjet(
+      req.user.tenantId,
       objetType,
       objetId,
     );
