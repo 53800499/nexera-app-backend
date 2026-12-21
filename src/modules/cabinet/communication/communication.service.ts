@@ -241,4 +241,95 @@ export class CommunicationService {
       },
     });
   }
+
+  // =========================================================================
+  // MIROIR CÔTÉ ENTREPRISE (Demandes reçues du cabinet & Documents partagés)
+  // =========================================================================
+  async listDemandesPourEntreprise(companyTenantId: string) {
+    return this.prisma.cabinetDemandePiece.findMany({
+      where: {
+        mandat: {
+          clientTenantId: companyTenantId,
+          isDeleted: false,
+        },
+        isDeleted: false,
+      },
+      include: {
+        mandat: {
+          select: {
+            id: true,
+            typeMandat: true,
+            cabinetEntite: { select: { id: true, raisonSociale: true } },
+          },
+        },
+      },
+      orderBy: [{ statut: 'asc' }, { dateDemande: 'desc' }],
+    });
+  }
+
+  async repondreDemandeEntreprise(
+    companyTenantId: string,
+    userId: string | null,
+    demandeId: string,
+    body: { libelle?: string; fichierUrl: string },
+  ) {
+    if (!body?.fichierUrl) {
+      throw new BadRequestException('Veuillez joindre un fichier pour répondre à cette demande.');
+    }
+
+    const demande = await this.prisma.cabinetDemandePiece.findFirst({
+      where: {
+        id: demandeId,
+        isDeleted: false,
+        mandat: { clientTenantId: companyTenantId, isDeleted: false },
+      },
+    });
+    if (!demande) {
+      throw new NotFoundException('Demande de pièce introuvable pour votre entreprise.');
+    }
+
+    const [document, updatedDemande] = await Promise.all([
+      this.prisma.cabinetDocumentPartage.create({
+        data: {
+          cabinetClientMandatId: demande.cabinetClientMandatId,
+          libelle: body.libelle?.trim() || `Pièce — ${demande.libelle}`,
+          fichierUrl: body.fichierUrl,
+          deposeParType: CabinetDeposeParType.CONTACT_CLIENT,
+          deposeParNom: 'Entreprise cliente',
+        },
+      }),
+      this.prisma.cabinetDemandePiece.update({
+        where: { id: demande.id },
+        data: { statut: CabinetStatutDemandePiece.RECUE },
+      }),
+    ]);
+
+    return {
+      message: 'Pièce transmise au cabinet avec succès.',
+      demande: updatedDemande,
+      document,
+    };
+  }
+
+  async listDocumentsPourEntreprise(companyTenantId: string) {
+    return this.prisma.cabinetDocumentPartage.findMany({
+      where: {
+        mandat: {
+          clientTenantId: companyTenantId,
+          isDeleted: false,
+        },
+        isDeleted: false,
+      },
+      include: {
+        mandat: {
+          select: {
+            id: true,
+            typeMandat: true,
+            cabinetEntite: { select: { id: true, raisonSociale: true } },
+          },
+        },
+      },
+      orderBy: { dateDepot: 'desc' },
+    });
+  }
 }

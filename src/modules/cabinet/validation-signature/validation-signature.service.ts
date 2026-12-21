@@ -320,4 +320,118 @@ export class ValidationSignatureService {
       signature,
     };
   }
+
+  /**
+   * Lister les livrables réels des entreprises liées au cabinet
+   * (Liasses fiscales, Cycles de paie, Rapports de frais) pour éviter la saisie manuelle d'UUID
+   */
+  async listObjetsEligibles(cabinetTenantId: string) {
+    const entite = await this.getOrCreateCabinetEntite(cabinetTenantId);
+
+    const [mandats, acces] = await Promise.all([
+      this.prisma.cabinetClientMandat.findMany({
+        where: { cabinetEntiteId: entite.id, isDeleted: false },
+        select: { clientTenantId: true },
+      }),
+      this.prisma.cabinetCompanyAccess.findMany({
+        where: { cabinetTenantId },
+        select: { companyTenantId: true },
+      }),
+    ]);
+
+    const clientTenantIds = Array.from(
+      new Set([
+        ...mandats.map((m) => m.clientTenantId),
+        ...acces.map((a) => a.companyTenantId),
+      ]),
+    );
+
+    if (clientTenantIds.length === 0) {
+      return [];
+    }
+
+    const tenants = await this.prisma.tenant.findMany({
+      where: { id: { in: clientTenantIds } },
+      select: { id: true, name: true },
+    });
+    const nameByTenant = new Map(tenants.map((t) => [t.id, t.name]));
+
+    const [liasses, cycles, rapports] = await Promise.all([
+      (this.prisma as any).taxLiasseFiscale
+        .findMany({
+          where: {
+            exerciceFiscal: {
+              contribuable: { tenantId: { in: clientTenantIds } },
+            },
+          },
+          include: {
+            exerciceFiscal: { include: { contribuable: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 30,
+        })
+        .catch(() => []),
+      (this.prisma as any).rhCyclePaie
+        .findMany({
+          where: { tenantId: { in: clientTenantIds } },
+          orderBy: [{ annee: 'desc' }, { mois: 'desc' }],
+          take: 30,
+        })
+        .catch(() => []),
+      (this.prisma as any).ndfRapportFrais
+        .findMany({
+          where: { tenantId: { in: clientTenantIds }, isDeleted: false },
+          orderBy: { createdAt: 'desc' },
+          take: 30,
+        })
+        .catch(() => []),
+    ]);
+
+    const items: {
+      objetType: string;
+      objetId: string;
+      label: string;
+      clientName: string;
+      statut: string;
+    }[] = [];
+
+    for (const l of liasses || []) {
+      const tid = l.exerciceFiscal?.contribuable?.tenantId;
+      const clientName = nameByTenant.get(tid) || 'Entreprise cliente';
+      const annee = l.exerciceFiscal?.dateFin
+        ? new Date(l.exerciceFiscal.dateFin).getFullYear()
+        : '';
+      items.push({
+        objetType: 'tax_liasse_fiscale',
+        objetId: l.id,
+        label: `Liasse Fiscale ${annee} — ${clientName} (${l.statut})`,
+        clientName,
+        statut: l.statut,
+      });
+    }
+
+    for (const c of cycles || []) {
+      const clientName = nameByTenant.get(c.tenantId) || 'Entreprise cliente';
+      items.push({
+        objetType: 'rh_cycle_paie',
+        objetId: c.id,
+        label: `Cycle de Paie ${String(c.mois).padStart(2, '0')}/${c.annee} — ${clientName} (${c.statut})`,
+        clientName,
+        statut: c.statut,
+      });
+    }
+
+    for (const r of rapports || []) {
+      const clientName = nameByTenant.get(r.tenantId) || 'Entreprise cliente';
+      items.push({
+        objetType: 'ndf_rapport_frais',
+        objetId: r.id,
+        label: `Rapport de Frais ${r.numeroRapport || r.id.slice(0, 8)} — ${clientName} (${r.statut})`,
+        clientName,
+        statut: r.statut,
+      });
+    }
+
+    return items;
+  }
 }

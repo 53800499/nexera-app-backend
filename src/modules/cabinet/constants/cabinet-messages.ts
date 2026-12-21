@@ -23,5 +23,11 @@ export const CabinetMessages = {
     "L'entreprise n'a pas autorisé la consultation des encaissements pour ce dossier.",
   SCOPE_CLIENTS_DENIED:
     "L'entreprise n'a pas autorisé la consultation des clients pour ce dossier.",
+  SCOPE_ACCOUNTING_DENIED:
+    "L'entreprise n'a pas autorisé l'accès à la comptabilité pour ce dossier.",
+  SCOPE_TAX_DENIED:
+    "L'entreprise n'a pas autorisé l'accès à la fiscalité pour ce dossier.",
+  SCOPE_PAYROLL_DENIED:
+    "L'entreprise n'a pas autorisé l'accès à la paie pour ce dossier.",
   PERMISSIONS_UPDATED: 'Les droits du cabinet ont été mis à jour.',
 } as const;

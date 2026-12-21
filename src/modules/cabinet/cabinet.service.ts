@@ -423,6 +423,347 @@ export class CabinetService {
     return { items, total, page, limit };
   }
 
+  async getCompanyAccounting(
+    cabinetTenantId: string,
+    companyTenantId: string,
+  ) {
+    await this.assertCabinetAccess(
+      cabinetTenantId,
+      companyTenantId,
+      CABINET_SCOPE_PERMISSIONS.ACCOUNTING_READ,
+    );
+
+    const exercices = await (this.prisma as any).comptaExercice.findMany({
+      where: { tenantId: companyTenantId },
+      orderBy: { dateDebut: 'desc' },
+      take: 5,
+    });
+    const exerciceActif =
+      exercices.find((e: any) => e.statut === 'OUVERT') || exercices[0] || null;
+
+    if (!exerciceActif) {
+      return {
+        exercices: [],
+        exerciceActif: null,
+        kpis: {
+          totalDebit: 0,
+          totalCredit: 0,
+          ecrituresValidees: 0,
+          ecrituresEnAttente: 0,
+          resultatNetEstime: 0,
+        },
+        balance: [],
+        ecritures: [],
+      };
+    }
+
+    const [lignes, ecritures, ecrituresValidees, ecrituresEnAttente] =
+      await Promise.all([
+        (this.prisma as any).comptaEcritureLigne.findMany({
+          where: {
+            ecriture: {
+              tenantId: companyTenantId,
+              exerciceId: exerciceActif.id,
+              statut: 'VALIDEE',
+            },
+          },
+          include: {
+            compte: { select: { id: true, numeroCompte: true, libelle: true, classe: true } },
+          },
+        }),
+        (this.prisma as any).comptaEcriture.findMany({
+          where: {
+            tenantId: companyTenantId,
+            exerciceId: exerciceActif.id,
+          },
+          include: {
+            journal: { select: { codeJournal: true, libelle: true } },
+            lignes: {
+              include: {
+                compte: { select: { numeroCompte: true, libelle: true } },
+              },
+              orderBy: { ordre: 'asc' },
+            },
+          },
+          orderBy: [{ dateEcriture: 'desc' }, { creeLe: 'desc' }],
+          take: 50,
+        }),
+        (this.prisma as any).comptaEcriture.count({
+          where: {
+            tenantId: companyTenantId,
+            exerciceId: exerciceActif.id,
+            statut: 'VALIDEE',
+          },
+        }),
+        (this.prisma as any).comptaEcriture.count({
+          where: {
+            tenantId: companyTenantId,
+            exerciceId: exerciceActif.id,
+            statut: { in: ['BROUILLON', 'EN_ATTENTE_VALIDATION'] },
+          },
+        }),
+      ]);
+
+    const balanceMap = new Map<
+      string,
+      {
+        numeroCompte: string;
+        libelle: string;
+        classe: number;
+        totalDebit: number;
+        totalCredit: number;
+        soldeDebiteur: number;
+        soldeCrediteur: number;
+      }
+    >();
+
+    let totalDebit = 0;
+    let totalCredit = 0;
+    let totalProduits = 0;
+    let totalCharges = 0;
+
+    for (const l of lignes || []) {
+      const num = l.compte?.numeroCompte || '';
+      if (!num) continue;
+      const d = Number(l.montantDebit || 0);
+      const c = Number(l.montantCredit || 0);
+      totalDebit += d;
+      totalCredit += c;
+      if (num.startsWith('7')) totalProduits += c - d;
+      if (num.startsWith('6')) totalCharges += d - c;
+
+      const cur = balanceMap.get(num) || {
+        numeroCompte: num,
+        libelle: l.compte?.libelle || num,
+        classe: Number(l.compte?.classe || num[0] || 0),
+        totalDebit: 0,
+        totalCredit: 0,
+        soldeDebiteur: 0,
+        soldeCrediteur: 0,
+      };
+      cur.totalDebit += d;
+      cur.totalCredit += c;
+      cur.soldeDebiteur = Math.max(0, cur.totalDebit - cur.totalCredit);
+      cur.soldeCrediteur = Math.max(0, cur.totalCredit - cur.totalDebit);
+      balanceMap.set(num, cur);
+    }
+
+    const balance = Array.from(balanceMap.values()).sort((a, b) =>
+      a.numeroCompte.localeCompare(b.numeroCompte),
+    );
+
+    return {
+      exercices,
+      exerciceActif,
+      kpis: {
+        totalDebit: Math.round(totalDebit * 100) / 100,
+        totalCredit: Math.round(totalCredit * 100) / 100,
+        ecrituresValidees,
+        ecrituresEnAttente,
+        resultatNetEstime: Math.round((totalProduits - totalCharges) * 100) / 100,
+      },
+      balance,
+      ecritures: ecritures.map((e: any) => ({
+        id: e.id,
+        numEcriture: e.numEcriture,
+        dateEcriture: e.dateEcriture,
+        libelle: e.libelle,
+        refPiece: e.refPiece,
+        statut: e.statut,
+        origine: e.origine,
+        journal: e.journal,
+        totalDebit: (e.lignes || []).reduce((s: number, x: any) => s + Number(x.montantDebit || 0), 0),
+        totalCredit: (e.lignes || []).reduce((s: number, x: any) => s + Number(x.montantCredit || 0), 0),
+        nbLignes: (e.lignes || []).length,
+      })),
+    };
+  }
+
+  async validateCompanyEcriture(
+    cabinetTenantId: string,
+    companyTenantId: string,
+    ecritureId: string,
+    userId?: string,
+  ) {
+    await this.assertCabinetAccess(
+      cabinetTenantId,
+      companyTenantId,
+      CABINET_SCOPE_PERMISSIONS.ACCOUNTING_READ,
+    );
+
+    const ecriture = await (this.prisma as any).comptaEcriture.findFirst({
+      where: { id: ecritureId, tenantId: companyTenantId },
+      include: { lignes: true, journal: true },
+    });
+    if (!ecriture) {
+      throw new NotFoundException('Écriture comptable introuvable pour ce dossier.');
+    }
+    if (ecriture.statut === 'VALIDEE') {
+      return { message: 'Écriture déjà validée.', ecriture };
+    }
+
+    const totDebit = (ecriture.lignes || []).reduce((s: number, l: any) => s + Number(l.montantDebit || 0), 0);
+    const totCredit = (ecriture.lignes || []).reduce((s: number, l: any) => s + Number(l.montantCredit || 0), 0);
+    if (Math.abs(totDebit - totCredit) > 0.05 || (ecriture.lignes || []).length < 2) {
+      throw new BadRequestException('Impossible de valider une écriture déséquilibrée ou incomplète.');
+    }
+
+    const codeJournal = ecriture.journal?.codeJournal || 'OD';
+    const annee = new Date(ecriture.dateEcriture).getFullYear();
+    const numEcriture =
+      ecriture.numEcriture ||
+      `${codeJournal}-${annee}-${String(Date.now()).slice(-5)}`;
+
+    const updated = await (this.prisma as any).comptaEcriture.update({
+      where: { id: ecriture.id },
+      data: {
+        statut: 'VALIDEE',
+        numEcriture,
+        validePar: userId || cabinetTenantId,
+      },
+    });
+
+    await (this.prisma as any).comptaValidation
+      .create({
+        data: {
+          ecritureId: ecriture.id,
+          decision: 'VALIDEE',
+          decidePar: userId || cabinetTenantId,
+          commentaire: 'Validée par le cabinet comptable en révision',
+        },
+      })
+      .catch(() => {});
+
+    return {
+      message: `Écriture ${numEcriture} validée définitivement.`,
+      ecriture: updated,
+    };
+  }
+
+  async getCompanyTax(cabinetTenantId: string, companyTenantId: string) {
+    await this.assertCabinetAccess(
+      cabinetTenantId,
+      companyTenantId,
+      CABINET_SCOPE_PERMISSIONS.TAX_READ,
+    );
+
+    const contribuable = await (this.prisma as any).taxContribuable.findFirst({
+      where: { tenantId: companyTenantId },
+    });
+
+    if (!contribuable) {
+      return {
+        contribuable: null,
+        declarationsTva: [],
+        exercicesFiscaux: [],
+      };
+    }
+
+    const [declarationsTva, exercicesFiscaux] = await Promise.all([
+      (this.prisma as any).taxDeclarationTva.findMany({
+        where: { taxContribuableId: contribuable.id },
+        orderBy: { periode: 'desc' },
+        take: 12,
+      }),
+      (this.prisma as any).taxExerciceFiscal.findMany({
+        where: { taxContribuableId: contribuable.id },
+        include: {
+          calculIs: true,
+          liasseFiscale: true,
+        },
+        orderBy: { dateFin: 'desc' },
+        take: 5,
+      }),
+    ]);
+
+    return {
+      contribuable,
+      declarationsTva,
+      exercicesFiscaux,
+    };
+  }
+
+  async viserCompanyLiasse(
+    cabinetTenantId: string,
+    companyTenantId: string,
+    liasseId: string,
+  ) {
+    await this.assertCabinetAccess(
+      cabinetTenantId,
+      companyTenantId,
+      CABINET_SCOPE_PERMISSIONS.TAX_READ,
+    );
+
+    const liasse = await (this.prisma as any).taxLiasseFiscale.findUnique({
+      where: { id: liasseId },
+      include: { exerciceFiscal: { include: { contribuable: true } } },
+    });
+    if (!liasse || liasse.exerciceFiscal?.contribuable?.tenantId !== companyTenantId) {
+      throw new NotFoundException('Liasse fiscale introuvable pour ce dossier.');
+    }
+
+    const updated = await (this.prisma as any).taxLiasseFiscale.update({
+      where: { id: liasseId },
+      data: {
+        valideParCabinet: true,
+        statut: 'VALIDEE',
+      },
+    });
+
+    return {
+      message: 'Visa du cabinet apposé sur la liasse fiscale avec succès.',
+      liasse: updated,
+    };
+  }
+
+  async getCompanyPayroll(cabinetTenantId: string, companyTenantId: string) {
+    await this.assertCabinetAccess(
+      cabinetTenantId,
+      companyTenantId,
+      CABINET_SCOPE_PERMISSIONS.PAYROLL_READ,
+    );
+
+    const cycles = await (this.prisma as any).rhCyclePaie.findMany({
+      where: { tenantId: companyTenantId },
+      include: {
+        bulletinsPaie: {
+          select: {
+            totalSalaireBrut: true,
+            netAPayer: true,
+            montantImpotSalaire: true,
+            montantVpsPatronale: true,
+            montantCnssSalariale: true,
+            montantCnssPatronale: true,
+          },
+        },
+      },
+      orderBy: [{ annee: 'desc' }, { mois: 'desc' }],
+      take: 12,
+    });
+
+    return {
+      cycles: (cycles || []).map((c: any) => {
+        const bulletins = c.bulletinsPaie || [];
+        return {
+          id: c.id,
+          annee: c.annee,
+          mois: c.mois,
+          statut: c.statut,
+          nombreBulletins: bulletins.length,
+          totalBrut: bulletins.reduce((s: number, b: any) => s + Number(b.totalSalaireBrut || 0), 0),
+          totalNet: bulletins.reduce((s: number, b: any) => s + Number(b.netAPayer || 0), 0),
+          totalIts: bulletins.reduce((s: number, b: any) => s + Number(b.montantImpotSalaire || 0), 0),
+          totalVps: bulletins.reduce((s: number, b: any) => s + Number(b.montantVpsPatronale || 0), 0),
+          totalCnss: bulletins.reduce(
+            (s: number, b: any) =>
+              s + Number(b.montantCnssSalariale || 0) + Number(b.montantCnssPatronale || 0),
+            0,
+          ),
+        };
+      }),
+    };
+  }
+
   private async assertCabinetAccess(
     cabinetTenantId: string,
     companyTenantId: string,
@@ -454,6 +795,15 @@ export class CabinetService {
       }
       if (requiredPermission === CABINET_SCOPE_PERMISSIONS.CLIENTS_READ) {
         throw new ForbiddenException(CabinetMessages.SCOPE_CLIENTS_DENIED);
+      }
+      if (requiredPermission === CABINET_SCOPE_PERMISSIONS.ACCOUNTING_READ) {
+        throw new ForbiddenException(CabinetMessages.SCOPE_ACCOUNTING_DENIED);
+      }
+      if (requiredPermission === CABINET_SCOPE_PERMISSIONS.TAX_READ) {
+        throw new ForbiddenException(CabinetMessages.SCOPE_TAX_DENIED);
+      }
+      if (requiredPermission === CABINET_SCOPE_PERMISSIONS.PAYROLL_READ) {
+        throw new ForbiddenException(CabinetMessages.SCOPE_PAYROLL_DENIED);
       }
       throw new ForbiddenException(CabinetMessages.SCOPE_INVOICES_DENIED);
     }

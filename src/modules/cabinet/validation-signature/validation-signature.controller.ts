@@ -43,6 +43,15 @@ export class ValidationSignatureController {
     );
   }
 
+  @Get('objets-eligibles')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Lister les livrables réels (liasses, cycles de paie, rapports de frais) des clients du cabinet' })
+  listObjetsEligibles(@Request() req: { user: { tenantId: string } }) {
+    return this.validationSignatureService.listObjetsEligibles(
+      req.user.tenantId,
+    );
+  }
+
   @Post('circuits')
   @Permissions('manage:settings', 'cabinet.read')
   @ApiOperation({ summary: 'Créer un modèle de circuit de validation' })

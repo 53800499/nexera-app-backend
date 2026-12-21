@@ -1,11 +1,14 @@
 import { Module } from '@nestjs/common';
 import { DatabaseModule } from '../../../infrastructure/database/database.module';
 import { CommunicationService } from './communication.service';
-import { CommunicationController } from './communication.controller';
+import {
+  CommunicationController,
+  CompanyCabinetCommunicationController,
+} from './communication.controller';
 
 @Module({
   imports: [DatabaseModule],
-  controllers: [CommunicationController],
+  controllers: [CommunicationController, CompanyCabinetCommunicationController],
   providers: [CommunicationService],
   exports: [CommunicationService],
 })

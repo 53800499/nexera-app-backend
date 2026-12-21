@@ -145,3 +145,38 @@ export class CommunicationController {
     );
   }
 }
+
+@ApiTags('cabinet-communication-entreprise')
+@ApiBearerAuth('access-token')
+@Controller('cabinet/entreprise')
+@UseGuards(JwtAuthGuard, PermissionsGuard)
+export class CompanyCabinetCommunicationController {
+  constructor(private readonly communicationService: CommunicationService) {}
+
+  @Get('demandes')
+  @ApiOperation({ summary: 'Lister les demandes de pièces envoyées par le cabinet à l’entreprise' })
+  listDemandes(@Request() req: { user: { tenantId: string } }) {
+    return this.communicationService.listDemandesPourEntreprise(req.user.tenantId);
+  }
+
+  @Post('demandes/:id/repondre')
+  @ApiOperation({ summary: 'Déposer un justificatif en réponse à une demande du cabinet' })
+  repondreDemande(
+    @Request() req: { user: { tenantId: string; id?: string } },
+    @Param('id') id: string,
+    @Body() body: { libelle?: string; fichierUrl: string },
+  ) {
+    return this.communicationService.repondreDemandeEntreprise(
+      req.user.tenantId,
+      req.user.id || null,
+      id,
+      body,
+    );
+  }
+
+  @Get('documents')
+  @ApiOperation({ summary: 'Lister les documents partagés entre le cabinet et l’entreprise' })
+  listDocuments(@Request() req: { user: { tenantId: string } }) {
+    return this.communicationService.listDocumentsPourEntreprise(req.user.tenantId);
+  }
+}

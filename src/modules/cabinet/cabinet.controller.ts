@@ -221,6 +221,76 @@ export class CabinetController {
       pagination.limit,
     );
   }
+
+  @Get('companies/:companyTenantId/accounting')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Balance, écritures et KPI comptables d’un dossier client' })
+  getCompanyAccounting(
+    @Request() req: { user: { tenantId: string } },
+    @Param('companyTenantId') companyTenantId: string,
+  ) {
+    return this.cabinetService.getCompanyAccounting(
+      req.user.tenantId,
+      companyTenantId,
+    );
+  }
+
+  @Post('companies/:companyTenantId/accounting/ecritures/:ecritureId/valider')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Valider définitivement une écriture comptable en attente sur un dossier client' })
+  validateCompanyEcriture(
+    @Request() req: { user: { tenantId: string; id?: string } },
+    @Param('companyTenantId') companyTenantId: string,
+    @Param('ecritureId') ecritureId: string,
+  ) {
+    return this.cabinetService.validateCompanyEcriture(
+      req.user.tenantId,
+      companyTenantId,
+      ecritureId,
+      req.user.id,
+    );
+  }
+
+  @Get('companies/:companyTenantId/tax')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Déclarations TVA, calcul IS et liasses fiscales d’un dossier client' })
+  getCompanyTax(
+    @Request() req: { user: { tenantId: string } },
+    @Param('companyTenantId') companyTenantId: string,
+  ) {
+    return this.cabinetService.getCompanyTax(
+      req.user.tenantId,
+      companyTenantId,
+    );
+  }
+
+  @Post('companies/:companyTenantId/tax/liasses/:liasseId/viser')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Apposer le visa cabinet en 1 clic sur une liasse fiscale du dossier client' })
+  viserCompanyLiasse(
+    @Request() req: { user: { tenantId: string } },
+    @Param('companyTenantId') companyTenantId: string,
+    @Param('liasseId') liasseId: string,
+  ) {
+    return this.cabinetService.viserCompanyLiasse(
+      req.user.tenantId,
+      companyTenantId,
+      liasseId,
+    );
+  }
+
+  @Get('companies/:companyTenantId/payroll')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Cycles de paie et cotisations sociales d’un dossier client' })
+  getCompanyPayroll(
+    @Request() req: { user: { tenantId: string } },
+    @Param('companyTenantId') companyTenantId: string,
+  ) {
+    return this.cabinetService.getCompanyPayroll(
+      req.user.tenantId,
+      companyTenantId,
+    );
+  }
 }
 
 @ApiTags('cabinet')
