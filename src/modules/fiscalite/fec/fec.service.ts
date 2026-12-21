@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { ExportFecDto } from '../dto/fiscalite.dto';
 
@@ -53,10 +53,18 @@ export class FecService {
 
   formatDateAaaammjj(date: Date | string): string {
     const d = new Date(date);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
+    if (Number.isNaN(d.getTime())) {
+      return '';
+    }
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
     return `${y}${m}${day}`;
+  }
+
+  private sanitizeField(value?: string | null): string {
+    if (!value) return '';
+    return String(value).replace(/[\r\n;\t]+/g, ' ').trim();
   }
 
   /**
@@ -130,109 +138,163 @@ export class FecService {
 
   /**
    * Génère le fichier plat FEC au format officiel Arrêté 1085-C
+   * directement à partir des écritures comptables validées (ComptaEcriture / ComptaEcritureLigne)
    */
   async genererFichierFec(
     tenantId: string,
     taxContribuableId: string,
     dto: ExportFecDto,
   ) {
-    const contribuable = await (this.prisma as any).taxContribuable.findUnique({
-      where: { id: taxContribuableId },
+    const contribuable = await (this.prisma as any).taxContribuable.findFirst({
+      where: { id: taxContribuableId, tenantId },
     });
     if (!contribuable) {
       throw new NotFoundException('Contribuable fiscal introuvable.');
     }
 
+    const dateCloture = new Date(dto.dateCloture);
+    if (Number.isNaN(dateCloture.getTime())) {
+      throw new BadRequestException(
+        'Date de clôture invalide. Que faire : renseignez une date de clôture valide au format AAAA-MM-JJ.',
+      );
+    }
+
     const ifu = contribuable.identifiantFiscalUnique.replace(/[^0-9A-Za-z]/g, '');
-    const dateClotureAaaammjj = this.formatDateAaaammjj(dto.dateCloture);
+    const dateClotureAaaammjj = this.formatDateAaaammjj(dateCloture);
     const separateur = dto.separateur === 'POINT_VIRGULE' ? ';' : '\t';
     const extension = dto.formatFichier === 'CSV' ? 'csv' : 'txt';
 
     // Règle Art. 6 : Nom officiel FEC_IFU_AAAAMMJJ
     const nomFichier = `FEC_${ifu}_${dateClotureAaaammjj}.${extension}`;
 
-    // Récupérer les écritures enregistrées dans le système
-    const ecrituresFisc = await (this.prisma as any).taxEcritureComptableFiscale.findMany({
-      where: { taxContribuableId },
-      orderBy: { dateEcriture: 'asc' },
+    // Résoudre l'exercice comptable correspondant à la date de clôture
+    let exercice = await (this.prisma as any).comptaExercice.findFirst({
+      where: {
+        tenantId,
+        dateDebut: { lte: dateCloture },
+        dateFin: { gte: dateCloture },
+      },
+      orderBy: { dateFin: 'desc' },
     });
 
-    // Construire les lignes normalisées
-    const lignes: FecLigne[] = [];
-
-    // 1. Ligne de report à nouveau (REPORT) - Art. 5 alinéa final
-    lignes.push({
-      codeJournal: 'RAN',
-      libJournal: 'Journal des Reports à Nouveau',
-      numEcriture: 'RAN-000001',
-      dateEcriture: `${dateClotureAaaammjj.substring(0, 4)}0101`,
-      numCompte: '121000',
-      libCompte: 'Report à nouveau créditeur',
-      refPiece: 'BILAN-N-1',
-      datePiece: `${dateClotureAaaammjj.substring(0, 4)}0101`,
-      libEcriture: 'REPORT', // Valeur imposée par l'Arrêté 1085-C
-      montDebit: 0,
-      montCredit: 25000000,
-      dateValid: `${dateClotureAaaammjj.substring(0, 4)}0101`,
-      codeDevise: 'XOF',
-    });
-
-    lignes.push({
-      codeJournal: 'RAN',
-      libJournal: 'Journal des Reports à Nouveau',
-      numEcriture: 'RAN-000001',
-      dateEcriture: `${dateClotureAaaammjj.substring(0, 4)}0101`,
-      numCompte: '521100',
-      libCompte: 'Banque locale',
-      refPiece: 'BILAN-N-1',
-      datePiece: `${dateClotureAaaammjj.substring(0, 4)}0101`,
-      libEcriture: 'REPORT',
-      montDebit: 25000000,
-      montCredit: 0,
-      dateValid: `${dateClotureAaaammjj.substring(0, 4)}0101`,
-      codeDevise: 'XOF',
-    });
-
-    // 2. Écritures d'opérations courantes
-    let seq = 1;
-    for (const ec of ecrituresFisc) {
-      const numEc = `OD-${String(seq++).padStart(6, '0')}`;
-      const dtStr = this.formatDateAaaammjj(ec.dateEcriture);
-
-      // Ligne Débit
-      lignes.push({
-        codeJournal: 'OD',
-        libJournal: 'Opérations Diverses Fiscales',
-        numEcriture: numEc,
-        dateEcriture: dtStr,
-        numCompte: ec.compteDebitSyscohada,
-        libCompte: ec.compteDebitSyscohada === '695' ? 'Impôts sur le résultat' : 'Compte de charge',
-        refPiece: `TAX-IS-${dtStr}`,
-        datePiece: dtStr,
-        libEcriture: 'Constatation de l’IS annuel calculé',
-        montDebit: ec.montant,
-        montCredit: 0,
-        dateValid: dtStr,
-        codeDevise: 'XOF',
-      });
-
-      // Ligne Crédit
-      lignes.push({
-        codeJournal: 'OD',
-        libJournal: 'Opérations Diverses Fiscales',
-        numEcriture: numEc,
-        dateEcriture: dtStr,
-        numCompte: ec.compteCreditSyscohada,
-        libCompte: ec.compteCreditSyscohada === '444' ? 'État, impôts sur les bénéfices' : 'Compte de tiers',
-        refPiece: `TAX-IS-${dtStr}`,
-        datePiece: dtStr,
-        libEcriture: 'Constatation de l’IS annuel calculé',
-        montDebit: 0,
-        montCredit: ec.montant,
-        dateValid: dtStr,
-        codeDevise: 'XOF',
+    if (!exercice) {
+      exercice = await (this.prisma as any).comptaExercice.findFirst({
+        where: {
+          tenantId,
+          annee: dateCloture.getUTCFullYear(),
+        },
+        orderBy: { dateFin: 'desc' },
       });
     }
+
+    const ecritureWhere: any = {
+      tenantId,
+      statut: 'VALIDEE',
+    };
+
+    if (exercice) {
+      ecritureWhere.exerciceId = exercice.id;
+    } else {
+      const annee = dateCloture.getUTCFullYear();
+      const debutAnnee = new Date(Date.UTC(annee, 0, 1, 0, 0, 0, 0));
+      const finCloture = new Date(dateCloture);
+      finCloture.setUTCHours(23, 59, 59, 999);
+      ecritureWhere.dateEcriture = {
+        gte: debutAnnee,
+        lte: finCloture,
+      };
+    }
+
+    // Récupérer toutes les lignes d'écritures comptables définitivement validées
+    const lignesCompta = await (this.prisma as any).comptaEcritureLigne.findMany({
+      where: {
+        ecriture: ecritureWhere,
+      },
+      include: {
+        compte: true,
+        compteAuxiliaire: true,
+        lettrage: true,
+        ecriture: {
+          include: {
+            journal: true,
+            validations: {
+              where: { decision: 'VALIDEE' },
+              orderBy: { decideLe: 'desc' },
+              take: 1,
+            },
+          },
+        },
+      },
+      orderBy: [
+        { ecriture: { dateEcriture: 'asc' } },
+        { ecriture: { numEcriture: 'asc' } },
+        { ordre: 'asc' },
+      ],
+    });
+
+    if (lignesCompta.length === 0) {
+      const periodeLabel = exercice
+        ? `l'exercice ${exercice.code || exercice.annee}`
+        : `la période clôturée au ${dto.dateCloture}`;
+      throw new BadRequestException(
+        `Aucune écriture comptable validée trouvée pour ${periodeLabel}. ` +
+          `Que faire : saisissez puis validez définitivement vos écritures dans Comptabilité → File de Validation avant de générer le FEC.`,
+      );
+    }
+
+    // Construire les lignes normalisées Arrêté 1085-C
+    const lignes: FecLigne[] = lignesCompta.map((l: any) => {
+      const e = l.ecriture;
+      const j = e.journal;
+      const c = l.compte;
+      const aux = l.compteAuxiliaire;
+      const lettrage = l.lettrage;
+
+      const codeJournal = this.sanitizeField(j?.codeJournal);
+      const libJournal = this.sanitizeField(j?.libelle);
+      const isReportANouveau =
+        j?.typeJournal === 'A_NOUVEAUX' ||
+        ['AN', 'RAN'].includes(codeJournal.toUpperCase());
+
+      const numEcriture = this.sanitizeField(e.numEcriture || `EC-${String(e.id).slice(0, 8)}`);
+      const dateEcriture = this.formatDateAaaammjj(e.dateEcriture);
+      const refPiece = this.sanitizeField(e.refPiece || numEcriture);
+      const datePiece = this.formatDateAaaammjj(e.datePiece || e.dateEcriture);
+      const validDate =
+        e.validations && e.validations[0]
+          ? e.validations[0].decideLe
+          : e.modifieLe || e.creeLe || e.dateEcriture;
+
+      const libEcriture = isReportANouveau
+        ? 'REPORT' // Valeur imposée par l'Arrêté 1085-C Art. 5 alinéa final
+        : this.sanitizeField(l.libelleLigne || e.libelle);
+
+      const montDevise =
+        l.montantDevise != null && Number(l.montantDevise) > 0
+          ? Number(l.montantDevise)
+          : undefined;
+
+      return {
+        codeJournal,
+        libJournal,
+        numEcriture,
+        dateEcriture,
+        numCompte: this.sanitizeField(c?.numeroCompte),
+        libCompte: this.sanitizeField(c?.libelle),
+        numCompteAux: aux?.numeroAuxiliaire ? this.sanitizeField(aux.numeroAuxiliaire) : undefined,
+        libCompteAux: aux?.libelle ? this.sanitizeField(aux.libelle) : undefined,
+        refPiece,
+        datePiece,
+        libEcriture,
+        montDebit: Number(l.montantDebit || 0),
+        montCredit: Number(l.montantCredit || 0),
+        letEcriture: lettrage?.codeLettre ? this.sanitizeField(lettrage.codeLettre) : undefined,
+        dateLetEcriture: lettrage?.lettreLe ? this.formatDateAaaammjj(lettrage.lettreLe) : undefined,
+        dateValid: this.formatDateAaaammjj(validDate),
+        montDevise,
+        codeDevise: this.sanitizeField(l.codeDevise) || 'XOF',
+      };
+    });
 
     // Validation préalable de conformité
     const auditConformite = this.validerConformite(lignes);
