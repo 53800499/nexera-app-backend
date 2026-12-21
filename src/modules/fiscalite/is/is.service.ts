@@ -348,7 +348,7 @@ export class ImpotSocietesService {
           },
         });
 
-        this.logger.log(`[Fiscalité M7] Événement fiscalite.is.valide publié pour exercice ${annee}.`);
+        this.logger.log(`[Fiscalité] Événement fiscalite.is.valide publié pour exercice ${annee}.`);
       } catch (e: any) {
         this.logger.error(`Erreur publication fiscalite.is.valide: ${e.message}`);
       }
@@ -421,7 +421,7 @@ export class ImpotSocietesService {
           },
         });
 
-        this.logger.log(`[Fiscalité M7] Événement fiscalite.is.acompte_paye publié pour acompte N°${acompte.numeroAcompte}.`);
+        this.logger.log(`[Fiscalité] Événement fiscalite.is.acompte_paye publié pour acompte N°${acompte.numeroAcompte}.`);
       } catch (e: any) {
         this.logger.error(`Erreur publication fiscalite.is.acompte_paye: ${e.message}`);
       }

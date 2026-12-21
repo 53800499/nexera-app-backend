@@ -912,13 +912,6 @@ export class PaieService {
           occurredAt: new Date(),
           payload,
         });
-
-        await this.integrationBus.publish({
-          eventName: 'rh.payroll.cycle_validated',
-          tenantId,
-          occurredAt: new Date(),
-          payload,
-        });
       }
     } catch (busErr) {
       console.error('Erreur publication événement payroll.cycle.validated vers M7 Fiscalité et M3 Comptabilité :', busErr);

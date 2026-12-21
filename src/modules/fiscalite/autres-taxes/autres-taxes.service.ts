@@ -1,9 +1,15 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
+import { IntegrationEventBus } from '../../../shared/events/integration-event.bus';
 
 @Injectable()
 export class AutresTaxesService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(AutresTaxesService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly integrationBus?: IntegrationEventBus,
+  ) {}
 
   calculerPatente(chiffreAffaires: number, zoneAdministrative = '1ère zone') {
     // CGI Bénin 2026 Art. 202 :
@@ -97,14 +103,57 @@ export class AutresTaxesService {
   }
 
   async validerDeclaration(id: string) {
-    return (this.prisma as any).taxDeclarationGenerique.update({
+    const updated = await (this.prisma as any).taxDeclarationGenerique.update({
       where: { id },
       data: { statut: 'VALIDEE' },
       include: {
         taxType: true,
+        contribuable: true,
         lignes: true,
       },
     });
+
+    const tenantId = updated.contribuable?.tenantId;
+    const montant = Math.round(Number(updated.montantCalcule || 0) * 100) / 100;
+    const codeTaxe = updated.taxType?.code || 'TAXE';
+
+    if (this.integrationBus && tenantId && montant > 0) {
+      try {
+        await this.integrationBus.publish({
+          eventName: 'fiscalite.autre_taxe.validee',
+          tenantId,
+          occurredAt: new Date(),
+          payload: {
+            declarationId: updated.id,
+            codeTaxe,
+            periode: updated.periodeOuExercice,
+            codeJournal: 'OD',
+            montantTotal: montant,
+            reference: `TAX-${codeTaxe}-${updated.periodeOuExercice}`,
+            libelle: `Constatation ${updated.taxType?.libelle || codeTaxe} (${updated.periodeOuExercice})`,
+            dateEcriture: updated.dateLimiteLegale || new Date(),
+            lignes: [
+              {
+                compteNumero: '641',
+                libelleLigne: `${updated.taxType?.libelle || codeTaxe} - ${updated.periodeOuExercice}`,
+                montantDebit: montant,
+                montantCredit: 0,
+              },
+              {
+                compteNumero: '442',
+                libelleLigne: `État, ${updated.taxType?.libelle || codeTaxe} à payer (${updated.periodeOuExercice})`,
+                montantDebit: 0,
+                montantCredit: montant,
+              },
+            ],
+          },
+        });
+      } catch (e: any) {
+        this.logger.error(`Erreur publication fiscalite.autre_taxe.validee: ${e.message}`);
+      }
+    }
+
+    return updated;
   }
 
   async declarerDeclaration(id: string) {
@@ -119,14 +168,57 @@ export class AutresTaxesService {
   }
 
   async marquerPayee(id: string) {
-    return (this.prisma as any).taxDeclarationGenerique.update({
+    const updated = await (this.prisma as any).taxDeclarationGenerique.update({
       where: { id },
       data: { statut: 'PAYEE' },
       include: {
         taxType: true,
+        contribuable: true,
         lignes: true,
       },
     });
+
+    const tenantId = updated.contribuable?.tenantId;
+    const montant = Math.round(Number(updated.montantCalcule || 0) * 100) / 100;
+    const codeTaxe = updated.taxType?.code || 'TAXE';
+
+    if (this.integrationBus && tenantId && montant > 0) {
+      try {
+        await this.integrationBus.publish({
+          eventName: 'fiscalite.autre_taxe.payee',
+          tenantId,
+          occurredAt: new Date(),
+          payload: {
+            declarationId: updated.id,
+            codeTaxe,
+            periode: updated.periodeOuExercice,
+            codeJournal: 'BQ',
+            montantTotal: montant,
+            reference: `PAY-${codeTaxe}-${updated.periodeOuExercice}`,
+            libelle: `Règlement ${updated.taxType?.libelle || codeTaxe} (${updated.periodeOuExercice})`,
+            dateEcriture: new Date(),
+            lignes: [
+              {
+                compteNumero: '442',
+                libelleLigne: `Règlement ${updated.taxType?.libelle || codeTaxe} (${updated.periodeOuExercice})`,
+                montantDebit: montant,
+                montantCredit: 0,
+              },
+              {
+                compteNumero: '5211',
+                libelleLigne: `Paiement bancaire ${updated.taxType?.libelle || codeTaxe}`,
+                montantDebit: 0,
+                montantCredit: montant,
+              },
+            ],
+          },
+        });
+      } catch (e: any) {
+        this.logger.error(`Erreur publication fiscalite.autre_taxe.payee: ${e.message}`);
+      }
+    }
+
+    return updated;
   }
 
   async supprimerDeclaration(id: string) {

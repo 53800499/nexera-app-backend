@@ -88,6 +88,12 @@ export class ComptaIntegrationEventHandler implements OnModuleInit {
     this.integrationBus.subscribe('fiscalite.is.acompte_paye', (event) =>
       this.handleEvent('M7', 'fiscalite.is.acompte_paye', event),
     );
+    this.integrationBus.subscribe('fiscalite.autre_taxe.validee', (event) =>
+      this.handleEvent('M7', 'fiscalite.autre_taxe.validee', event),
+    );
+    this.integrationBus.subscribe('fiscalite.autre_taxe.payee', (event) =>
+      this.handleEvent('M7', 'fiscalite.autre_taxe.payee', event),
+    );
 
     this.logger.log('Souscriptions événementielles de comptabilité actives avec succès (M1, M2, M4, M5, M7).');
   }

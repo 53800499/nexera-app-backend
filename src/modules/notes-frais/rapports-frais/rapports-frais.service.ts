@@ -448,13 +448,6 @@ export class RapportsFraisService {
           occurredAt: new Date(),
           payload,
         });
-
-        await this.integrationBus.publish({
-          eventName: 'ndf.report_approved',
-          tenantId,
-          occurredAt: new Date(),
-          payload,
-        });
       }
     } catch (busErr) {
       console.error('Erreur publication événement expense_report.approved vers M7 Fiscalité et M3 Comptabilité :', busErr);

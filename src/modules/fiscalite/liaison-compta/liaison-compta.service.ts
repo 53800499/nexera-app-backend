@@ -218,7 +218,7 @@ export class LiaisonComptaService {
       await (this.prisma as any).taxSoldeComptableConsulte.create({
         data: {
           taxExerciceFiscalId: ex.id,
-          compteSyscohadaConsulte: 'Classes 6 & 7 / Résultat Net M3',
+          compteSyscohadaConsulte: 'Classes 6 & 7 / Résultat Net Comptable',
           soldeLu: resultatComptableNet,
           exerciceComptableStatutALaLecture: comptaEx.statut,
         },

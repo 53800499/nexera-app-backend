@@ -224,6 +224,38 @@ export class MoteurReglesService {
     },
     userId?: string,
   ) {
+    // 0. Contrôle d'idempotence : éviter les doublons d'écritures pour une même pièce/opération déjà traitée
+    if (dto.referenceExterne && !dto.referenceExterne.startsWith('EVT-')) {
+      const idempotencyAliases: Record<string, string[]> = {
+        'payroll.cycle.validated': ['payroll.cycle.validated', 'rh.payroll.cycle_validated'],
+        'rh.payroll.cycle_validated': ['payroll.cycle.validated', 'rh.payroll.cycle_validated'],
+        'expense_report.approved': ['expense_report.approved', 'ndf.report_approved', 'ndf.expense_approved'],
+        'ndf.report_approved': ['expense_report.approved', 'ndf.report_approved', 'ndf.expense_approved'],
+        'ndf.expense_approved': ['expense_report.approved', 'ndf.report_approved', 'ndf.expense_approved'],
+        'payment.recorded': ['payment.recorded', 'payment.received'],
+        'payment.received': ['payment.recorded', 'payment.received'],
+      };
+      const typesToCheck = idempotencyAliases[dto.typeEvenement] || [dto.typeEvenement];
+      const existing = await (this.prisma as any).comptaEvenementSource.findFirst({
+        where: {
+          tenantId,
+          moduleSource: dto.moduleSource,
+          typeEvenement: { in: typesToCheck },
+          referenceExterne: dto.referenceExterne,
+          statutTraitement: 'TRAITE',
+          ecritureGenereeId: { not: null },
+        },
+      });
+      if (existing) {
+        return {
+          evenementId: existing.id,
+          statut: 'TRAITE',
+          ecritureId: existing.ecritureGenereeId,
+          deduplique: true,
+        };
+      }
+    }
+
     // 1. Enregistrer l'événement source
     const evenement = await (this.prisma as any).comptaEvenementSource.create({
       data: {
@@ -345,6 +377,8 @@ export class MoteurReglesService {
       'fiscalite.tva.payee': 'Règlement de la TVA',
       'fiscalite.is.valide': 'Validation impôt sur les sociétés (IS)',
       'fiscalite.is.acompte_paye': 'Acompte impôt sur les sociétés (IS)',
+      'fiscalite.autre_taxe.validee': 'Constatation taxe locale / Patente / TPS',
+      'fiscalite.autre_taxe.payee': 'Règlement taxe locale / Patente / TPS',
     };
 
     const baseLabel = eventLabels[typeEvenement] || typeEvenement.replace(/[._]/g, ' ');
@@ -898,6 +932,8 @@ export class MoteurReglesService {
         numero.startsWith('4412') ? 'État, acomptes sur impôts sur les bénéfices' :
         numero.startsWith('444') || numero.startsWith('4411') ? 'État, impôts sur les bénéfices (IS)' :
         numero.startsWith('695') ? 'Impôts sur les bénéfices et sociétés' :
+        numero.startsWith('641') ? 'Impôts et taxes directs (Patente, TPS, TFU)' :
+        numero.startsWith('442') ? 'État, autres impôts et taxes' :
         numero.startsWith('891') ? 'Impôt sur le résultat' : `Compte ${numero}`
       );
 

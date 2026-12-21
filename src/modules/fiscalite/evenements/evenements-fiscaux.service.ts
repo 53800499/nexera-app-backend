@@ -18,7 +18,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
         try {
           await this.onInvoiceIssued(event);
         } catch (err: any) {
-          this.logger.error(`Erreur traitement fiscal facture M1/M2 : ${err.message}`);
+          this.logger.error(`Erreur traitement fiscal facture (Facturation & Ventes) : ${err.message}`);
         }
       });
 
@@ -26,7 +26,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
         try {
           await this.onCreditNoteIssued(event);
         } catch (err: any) {
-          this.logger.error(`Erreur traitement fiscal avoir client M1 : ${err.message}`);
+          this.logger.error(`Erreur traitement fiscal avoir client (Facturation & Ventes) : ${err.message}`);
         }
       });
 
@@ -34,7 +34,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
         try {
           await this.onInvoiceCancelled(event);
         } catch (err: any) {
-          this.logger.error(`Erreur traitement fiscal annulation facture M1 : ${err.message}`);
+          this.logger.error(`Erreur traitement fiscal annulation facture (Facturation & Ventes) : ${err.message}`);
         }
       });
 
@@ -43,7 +43,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
         try {
           await this.onPayrollCycleValidated(event);
         } catch (err: any) {
-          this.logger.error(`Erreur consolidation paie M4 dans calendrier fiscal : ${err.message}`);
+          this.logger.error(`Erreur consolidation paie (RH & Paie) dans calendrier fiscal : ${err.message}`);
         }
       });
 
@@ -51,7 +51,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
         try {
           await this.onPayrollCycleValidated(event);
         } catch (err: any) {
-          this.logger.error(`Erreur consolidation paie M4 (alias) : ${err.message}`);
+          this.logger.error(`Erreur consolidation paie (RH & Paie) : ${err.message}`);
         }
       });
 
@@ -60,7 +60,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
         try {
           await this.onExpenseReportApproved(event);
         } catch (err: any) {
-          this.logger.error(`Erreur traitement fiscal note de frais M5 : ${err.message}`);
+          this.logger.error(`Erreur traitement fiscal note de frais (Notes de Frais) : ${err.message}`);
         }
       });
 
@@ -68,7 +68,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
         try {
           await this.onExpenseReportApproved(event);
         } catch (err: any) {
-          this.logger.error(`Erreur traitement fiscal note de frais M5 (alias) : ${err.message}`);
+          this.logger.error(`Erreur traitement fiscal note de frais (Notes de Frais) : ${err.message}`);
         }
       });
 
@@ -76,16 +76,32 @@ export class EvenementsFiscauxService implements OnModuleInit {
         try {
           await this.onExpenseReportApproved(event);
         } catch (err: any) {
-          this.logger.error(`Erreur traitement fiscal note de frais M5 (alias) : ${err.message}`);
+          this.logger.error(`Erreur traitement fiscal note de frais (Notes de Frais) : ${err.message}`);
         }
       });
 
-      this.logger.log('EvenementsFiscauxService connecté à tous les flux (M1, M4, M5).');
+      this.logger.log('EvenementsFiscauxService connecté aux flux Facturation, RH & Paie et Notes de Frais.');
     }
   }
 
   /**
-   * 1. Traitement Vente / Facture M2 : enregistrement événement + injection dans déclaration TVA
+   * Résolution stricte du contribuable par tenantId (isolation multi-tenant)
+   */
+  private async findContribuableStrict(tenantId?: string) {
+    if (!tenantId) return null;
+    const contribuable = await (this.prisma as any).taxContribuable.findFirst({
+      where: { tenantId },
+    });
+    if (!contribuable) {
+      this.logger.warn(
+        `[Fiscalité] Aucun profil contribuable configuré pour le tenant ${tenantId}. Événement ignoré (isolation multi-tenant).`,
+      );
+    }
+    return contribuable;
+  }
+
+  /**
+   * 1. Traitement Vente / Facture M2 : enregistrement événement + injection dans déclaration TVA + retenue AIB
    */
   private async onInvoiceIssued(event: any) {
     const { tenantId, payload } = event;
@@ -97,12 +113,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
     });
     if (!invoice) return;
 
-    let contribuable = await (this.prisma as any).taxContribuable.findFirst({
-      where: { tenantId },
-    });
-    if (!contribuable) {
-      contribuable = await (this.prisma as any).taxContribuable.findFirst();
-    }
+    const contribuable = await this.findContribuableStrict(tenantId || invoice.tenantId);
     if (!contribuable) return;
 
     const dateEvt = invoice.issueDate ? new Date(invoice.issueDate) : new Date();
@@ -121,8 +132,32 @@ export class EvenementsFiscauxService implements OnModuleInit {
     // Injection automatique dans la déclaration de TVA de la période
     await this.integrerFactureDansTva(contribuable.id, invoice, evt.id);
 
+    // Enregistrement automatique de la retenue AIB si la facture comporte un AIB e-MECeF
+    const aibAmount = Number(invoice.mecefAibAmount || 0);
+    if (aibAmount > 0) {
+      const existingAib = await (this.prisma as any).taxRetenueAib.findFirst({
+        where: { taxContribuableId: contribuable.id, evenementSourceId: evt.id },
+      });
+      if (!existingAib) {
+        const periodeAib = `${dateEvt.getFullYear()}-${String(dateEvt.getMonth() + 1).padStart(2, '0')}`;
+        const isTaux5 = invoice.mecefAibType === 'B';
+        await (this.prisma as any).taxRetenueAib.create({
+          data: {
+            taxContribuableId: contribuable.id,
+            evenementSourceId: evt.id,
+            natureOperation: isTaux5 ? 'ACHAT_NON_IMMATRICULE' : 'ACHAT_COMMERCIAL_IFU',
+            tauxApplique: isTaux5 ? 5 : 1,
+            base: invoice.totalHt || 0,
+            montantRetenu: Math.round(aibAmount * 100) / 100,
+            periodeDeclarative: periodeAib,
+            imputableIs: true,
+          },
+        });
+      }
+    }
+
     this.logger.log(
-      `[Fiscalité M7] Facture ${invoice.number} intégrée dans la TVA du contribuable (HT: ${invoice.totalHt} FCFA, Taxe: ${invoice.totalTax} FCFA)`,
+      `[Fiscalité] Facture ${invoice.number} intégrée dans la TVA du contribuable (HT: ${invoice.totalHt} FCFA, Taxe: ${invoice.totalTax} FCFA${aibAmount > 0 ? `, AIB: ${aibAmount} FCFA` : ''})`,
     );
   }
 
@@ -131,24 +166,31 @@ export class EvenementsFiscauxService implements OnModuleInit {
    */
   private async onPayrollCycleValidated(event: any) {
     const { tenantId, payload } = event;
-    const { cyclePaieId, annee, mois, totalIts, totalVps, totalCnss } = payload || {};
+    const { cyclePaieId, annee, mois, totalIts, totalVps } = payload || {};
 
-    let contribuable = await (this.prisma as any).taxContribuable.findFirst({
-      where: { tenantId },
-    });
-    if (!contribuable) {
-      contribuable = await (this.prisma as any).taxContribuable.findFirst();
-    }
+    const contribuable = await this.findContribuableStrict(tenantId);
     if (!contribuable) return;
 
     const periode = `${annee}-${String(mois).padStart(2, '0')}`;
     const totalFiscalPaie = (totalIts || 0) + (totalVps || 0);
+    const refCycle = cyclePaieId || `CYCLE-${periode}`;
+
+    // Idempotence : éviter la création d'obligations en double pour un même cycle de paie
+    const existingObligation = await (this.prisma as any).taxObligationPaieRecue.findFirst({
+      where: {
+        taxContribuableId: contribuable.id,
+        referenceObjetM4: refCycle,
+      },
+    });
+    if (existingObligation) {
+      return;
+    }
 
     // Enregistrer l'événement source M4
     await this.capturerEvenement({
       moduleSource: 'M4_RH_PAIE',
       typeEvenement: 'PAIE_CYCLE_VALIDE',
-      referenceObjetSource: cyclePaieId || `CYCLE-${periode}`,
+      referenceObjetSource: refCycle,
       taxContribuableId: contribuable.id,
       dateEvenement: new Date(),
       montantHt: totalFiscalPaie,
@@ -167,7 +209,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
     const obligation = await (this.prisma as any).taxObligationPaieRecue.create({
       data: {
         taxContribuableId: contribuable.id,
-        referenceObjetM4: cyclePaieId || `CYCLE-${periode}`,
+        referenceObjetM4: refCycle,
         typeObligation: 'ITS_VPS_CNSS_BENIN',
         periode,
         montant: totalFiscalPaie,
@@ -215,7 +257,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
     }
 
     this.logger.log(
-      `[Fiscalité M7] Obligations salariales consolidées pour la période ${periode} : ITS (${totalIts} FCFA) + VPS (${totalVps} FCFA). Échéance créée au 10/${String(nextMonth).padStart(2, '0')}/${nextYear}.`,
+      `[Fiscalité] Obligations salariales consolidées pour la période ${periode} : ITS (${totalIts} FCFA) + VPS (${totalVps} FCFA). Échéance créée au 10/${String(nextMonth).padStart(2, '0')}/${nextYear}.`,
     );
   }
 
@@ -227,12 +269,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
     const { rapportFraisId, numeroRapport, depenses } = payload || {};
     if (!depenses || !Array.isArray(depenses)) return;
 
-    let contribuable = await (this.prisma as any).taxContribuable.findFirst({
-      where: { tenantId },
-    });
-    if (!contribuable) {
-      contribuable = await (this.prisma as any).taxContribuable.findFirst();
-    }
+    const contribuable = await this.findContribuableStrict(tenantId);
     if (!contribuable) return;
 
     for (const dep of depenses) {
@@ -253,11 +290,11 @@ export class EvenementsFiscauxService implements OnModuleInit {
           natureFiscale: 'NOTE_FRAIS_DEDUCTIBLE',
         });
 
-        // Déclaration TVA du mois
+        // Déclaration TVA du mois (CGI Bénin 2026 Art. 259 : échéance au 10 du mois M+1)
         const nextMonth = dateDepense.getMonth() + 1 === 12 ? 1 : dateDepense.getMonth() + 2;
         const nextYear = dateDepense.getMonth() + 1 === 12 ? year + 1 : year;
         const dateLimiteLegale = new Date(
-          `${nextYear}-${String(nextMonth).padStart(2, '0')}-20T00:00:00.000Z`,
+          `${nextYear}-${String(nextMonth).padStart(2, '0')}-10T00:00:00.000Z`,
         );
 
         let declaration = await (this.prisma as any).taxDeclarationTva.findUnique({
@@ -284,27 +321,36 @@ export class EvenementsFiscauxService implements OnModuleInit {
           });
         }
 
-        await (this.prisma as any).taxDeclarationTvaLigne.create({
-          data: {
+        const existingLine = await (this.prisma as any).taxDeclarationTvaLigne.findFirst({
+          where: {
             taxDeclarationTvaId: declaration.id,
-            nature: 'NOTE_FRAIS_DEDUCTIBLE',
-            tauxApplique: dep.montantHt ? Math.round((dep.montantTva / dep.montantHt) * 100) : 18,
-            baseHorsTaxe: dep.montantHt || 0,
-            montantTva: dep.montantTva || 0,
             evenementSourceId: evt.id,
           },
         });
 
-        await this.recalculerDeclarationTva(declaration.id);
+        if (!existingLine) {
+          await (this.prisma as any).taxDeclarationTvaLigne.create({
+            data: {
+              taxDeclarationTvaId: declaration.id,
+              nature: 'NOTE_FRAIS_DEDUCTIBLE',
+              tauxApplique: dep.montantHt ? Math.round((dep.montantTva / dep.montantHt) * 100) : 18,
+              baseHorsTaxe: dep.montantHt || 0,
+              montantTva: dep.montantTva || 0,
+              evenementSourceId: evt.id,
+            },
+          });
 
-        await (this.prisma as any).taxEvenementSource.update({
-          where: { id: evt.id },
-          data: { statutTraitement: 'INTEGRE_DECLARATION' },
-        });
+          await this.recalculerDeclarationTva(declaration.id);
 
-        this.logger.log(
-          `[Fiscalité M7] TVA déductible sur note de frais ${numeroRapport} intégrée : ${dep.montantTva} FCFA`,
-        );
+          await (this.prisma as any).taxEvenementSource.update({
+            where: { id: evt.id },
+            data: { statutTraitement: 'INTEGRE_DECLARATION' },
+          });
+
+          this.logger.log(
+            `[Fiscalité] TVA déductible sur note de frais ${numeroRapport} intégrée : ${dep.montantTva} FCFA`,
+          );
+        }
       }
     }
   }
@@ -325,7 +371,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
     const nextMonth = issueDate.getMonth() + 1 === 12 ? 1 : issueDate.getMonth() + 2;
     const nextYear = issueDate.getMonth() + 1 === 12 ? year + 1 : year;
     const dateLimiteLegale = new Date(
-      `${nextYear}-${String(nextMonth).padStart(2, '0')}-20T00:00:00.000Z`,
+      `${nextYear}-${String(nextMonth).padStart(2, '0')}-10T00:00:00.000Z`,
     );
 
     let declaration = await (this.prisma as any).taxDeclarationTva.findUnique({
@@ -388,12 +434,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
     const creditNoteId = payload?.creditNoteId;
     if (!creditNoteId) return;
 
-    let contribuable = await (this.prisma as any).taxContribuable.findFirst({
-      where: { tenantId },
-    });
-    if (!contribuable) {
-      contribuable = await (this.prisma as any).taxContribuable.findFirst();
-    }
+    const contribuable = await this.findContribuableStrict(tenantId);
     if (!contribuable) return;
 
     const dateEvt = payload.issueDate ? new Date(payload.issueDate) : new Date();
@@ -425,7 +466,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
     }, evt.id);
 
     this.logger.log(
-      `[Fiscalité M7] Avoir client ${payload.creditNoteNumber || creditNoteId} intégré dans la déclaration TVA (Régularisation TVA: -${Math.abs(totalTax)} FCFA)`,
+      `[Fiscalité] Avoir client ${payload.creditNoteNumber || creditNoteId} intégré dans la déclaration TVA (Régularisation TVA: -${Math.abs(totalTax)} FCFA)`,
     );
   }
 
@@ -437,12 +478,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
     const invoiceId = payload?.originalInvoiceId || payload?.invoiceId;
     if (!invoiceId) return;
 
-    let contribuable = await (this.prisma as any).taxContribuable.findFirst({
-      where: { tenantId },
-    });
-    if (!contribuable) {
-      contribuable = await (this.prisma as any).taxContribuable.findFirst();
-    }
+    const contribuable = await this.findContribuableStrict(tenantId);
     if (!contribuable) return;
 
     const invoice = await (this.prisma as any).invoice.findUnique({
@@ -472,7 +508,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
     }, evt.id);
 
     this.logger.log(
-      `[Fiscalité M7] Annulation facture ${invoice.number} prise en compte dans la TVA (Déduction TVA: -${Math.abs(invoice.totalTax || 0)} FCFA)`,
+      `[Fiscalité] Annulation facture ${invoice.number} prise en compte dans la TVA (Déduction TVA: -${Math.abs(invoice.totalTax || 0)} FCFA)`,
     );
   }
 
@@ -492,7 +528,7 @@ export class EvenementsFiscauxService implements OnModuleInit {
     const nextMonth = issueDate.getMonth() + 1 === 12 ? 1 : issueDate.getMonth() + 2;
     const nextYear = issueDate.getMonth() + 1 === 12 ? year + 1 : year;
     const dateLimiteLegale = new Date(
-      `${nextYear}-${String(nextMonth).padStart(2, '0')}-20T00:00:00.000Z`,
+      `${nextYear}-${String(nextMonth).padStart(2, '0')}-10T00:00:00.000Z`,
     );
 
     let declaration = await (this.prisma as any).taxDeclarationTva.findUnique({
@@ -601,6 +637,18 @@ export class EvenementsFiscauxService implements OnModuleInit {
     montantTaxe?: number;
     natureFiscale?: string;
   }) {
+    const existing = await (this.prisma as any).taxEvenementSource.findFirst({
+      where: {
+        taxContribuableId: data.taxContribuableId,
+        moduleSource: data.moduleSource,
+        typeEvenement: data.typeEvenement,
+        referenceObjetSource: data.referenceObjetSource,
+      },
+    });
+    if (existing) {
+      return existing;
+    }
+
     return (this.prisma as any).taxEvenementSource.create({
       data: {
         moduleSource: data.moduleSource,

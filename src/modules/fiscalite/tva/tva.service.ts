@@ -115,6 +115,9 @@ export class TvaService {
       let nature: any = 'VENTE_TAXABLE';
       if (ev.typeEvenement === 'ACHAT_RECU') nature = 'ACHAT_DEDUCTIBLE';
       if (ev.typeEvenement === 'NOTE_FRAIS_APPROUVEE') nature = 'NOTE_FRAIS_DEDUCTIBLE';
+      if (ev.typeEvenement === 'AVOIR_VALIDE' || ev.typeEvenement === 'VENTE_ANNULEE') {
+        nature = 'REGULARISATION_AVOIR';
+      }
 
       const taux = ev.montantHt && ev.montantTaxe ? Math.round((ev.montantTaxe / ev.montantHt) * 100) : 18;
 
@@ -172,6 +175,8 @@ export class TvaService {
     for (const l of dec.lignes) {
       if (l.nature === 'VENTE_TAXABLE') {
         totalCollectee += l.montantTva;
+      } else if (l.nature === 'REGULARISATION_AVOIR' || l.nature === 'AVOIR_VENTE') {
+        totalCollectee += l.montantTva; // Montant négatif réduisant la TVA collectée
       } else if (
         l.nature === 'ACHAT_DEDUCTIBLE' ||
         l.nature === 'IMPORTATION' ||
@@ -285,7 +290,7 @@ export class TvaService {
             },
           });
 
-          this.logger.log(`[Fiscalité M7] Événement fiscalite.tva.liquidee publié pour période ${dec.periode}.`);
+          this.logger.log(`[Fiscalité] Événement fiscalite.tva.liquidee publié pour période ${dec.periode}.`);
         } catch (e: any) {
           this.logger.error(`Erreur publication fiscalite.tva.liquidee: ${e.message}`);
         }
@@ -362,7 +367,7 @@ export class TvaService {
           },
         });
 
-        this.logger.log(`[Fiscalité M7] Événement fiscalite.tva.payee publié pour période ${dec.periode}.`);
+        this.logger.log(`[Fiscalité] Événement fiscalite.tva.payee publié pour période ${dec.periode}.`);
       } catch (e: any) {
         this.logger.error(`Erreur publication fiscalite.tva.payee: ${e.message}`);
       }

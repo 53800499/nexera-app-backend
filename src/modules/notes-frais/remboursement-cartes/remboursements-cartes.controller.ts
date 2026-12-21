@@ -61,7 +61,7 @@ export class RemboursementsCartesController {
   @Permissions('ndf.refund.manage')
   @ApiOperation({
     summary:
-      'Basculer le remboursement vers le prochain bulletin de paie M4',
+      'Basculer le remboursement vers le prochain bulletin de paie (RH & Paie)',
   })
   @ApiParam({ name: 'id', description: 'ID du remboursement' })
   async basculerSurBulletinPaie(
