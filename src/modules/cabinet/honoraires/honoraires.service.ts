@@ -7,6 +7,7 @@ import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import {
   CreateCabinetNoteHonorairesDto,
   CreateCabinetTempsPasseDto,
+  CreateNoteFromTempsDto,
   UpdateCabinetNoteHonorairesDto,
   UpdateCabinetTempsPasseDto,
 } from '../dto/honoraires.dto';
@@ -193,6 +194,26 @@ export class HonorairesService {
     return { success: true, message: 'Relevé de temps supprimé.' };
   }
 
+  private async generateNextNoteNumero(cabinetEntiteId: string, year: number): Promise<string> {
+    const prefix = `HON-${year}-`;
+    const count = await this.prisma.cabinetNoteHonoraires.count({
+      where: {
+        mandat: { cabinetEntiteId },
+        numero: { startsWith: prefix },
+      },
+    });
+    let seq = count + 1;
+    for (let i = 0; i < 20; i++) {
+      const candidate = `${prefix}${String(seq + i).padStart(5, '0')}`;
+      const exists = await this.prisma.cabinetNoteHonoraires.findFirst({
+        where: { mandat: { cabinetEntiteId }, numero: candidate },
+        select: { id: true },
+      });
+      if (!exists) return candidate;
+    }
+    return `${prefix}${String(Date.now()).slice(-5)}`;
+  }
+
   // NOTES D'HONORAIRES
   async listNotesHonoraires(cabinetTenantId: string, mandatId?: string) {
     const entite = await this.getOrCreateCabinetEntite(cabinetTenantId);
@@ -212,6 +233,15 @@ export class HonorairesService {
             id: true,
             typeMandat: true,
             clientTenantId: true,
+            cabinetEntite: {
+              select: {
+                raisonSociale: true,
+                numeroInscriptionOrdre: true,
+                adresse: true,
+                telephone: true,
+                emailContact: true,
+              },
+            },
             collaborateurResponsable: {
               select: { id: true, nomPrenoms: true },
             },
@@ -257,11 +287,17 @@ export class HonorairesService {
       throw new NotFoundException('Mandat introuvable.');
     }
 
+    const dateEmission = new Date(dto.dateEmission);
+    const numero =
+      dto.numero && dto.numero.trim() && dto.numero.trim().toUpperCase() !== 'AUTO'
+        ? dto.numero.trim()
+        : await this.generateNextNoteNumero(entite.id, dateEmission.getFullYear());
+
     return this.prisma.cabinetNoteHonoraires.create({
       data: {
         cabinetClientMandatId: dto.cabinetClientMandatId,
-        numero: dto.numero,
-        dateEmission: new Date(dto.dateEmission),
+        numero,
+        dateEmission,
         montantTotalHt: dto.montantTotalHt,
         montantTva: dto.montantTva || 0,
         montantTotalTtc: dto.montantTotalTtc,
@@ -275,6 +311,79 @@ export class HonorairesService {
             montant: l.montant,
           })),
         },
+      },
+      include: { lignes: true, mandat: true },
+    });
+  }
+
+  async createNoteFromTemps(
+    cabinetTenantId: string,
+    dto: CreateNoteFromTempsDto,
+  ) {
+    const entite = await this.getOrCreateCabinetEntite(cabinetTenantId);
+
+    const mandat = await this.prisma.cabinetClientMandat.findFirst({
+      where: { id: dto.cabinetClientMandatId, cabinetEntiteId: entite.id },
+    });
+    if (!mandat) {
+      throw new NotFoundException('Mandat introuvable.');
+    }
+
+    const tempsFacturables = await this.prisma.cabinetTempsPasse.findMany({
+      where: {
+        facturable: true,
+        isDeleted: false,
+        mission: { cabinetClientMandatId: mandat.id },
+      },
+      include: {
+        mission: { select: { id: true, libelle: true } },
+      },
+    });
+
+    if (!tempsFacturables.length) {
+      throw new BadRequestException(
+        'Aucun relevé de temps facturable trouvé sur ce dossier client.',
+      );
+    }
+
+    const byMission = new Map<string, { libelle: string; heures: number }>();
+    for (const t of tempsFacturables) {
+      const key = t.mission.id;
+      const prev = byMission.get(key) || { libelle: t.mission.libelle, heures: 0 };
+      prev.heures += Number(t.dureeHeures || 0);
+      byMission.set(key, prev);
+    }
+
+    const tauxHoraire = Number(dto.tauxHoraire);
+    const tauxTva = dto.tauxTva !== undefined ? Number(dto.tauxTva) : 18;
+    const lignes = Array.from(byMission.values()).map((entry) => {
+      const heures = Math.round(entry.heures * 100) / 100;
+      const montant = Math.round(heures * tauxHoraire);
+      return {
+        libelle: `${entry.libelle} (${heures} h facturables)`,
+        quantite: heures,
+        prixUnitaire: tauxHoraire,
+        montant,
+      };
+    });
+
+    const montantTotalHt = lignes.reduce((sum, l) => sum + l.montant, 0);
+    const montantTva = Math.round((montantTotalHt * tauxTva) / 100);
+    const montantTotalTtc = montantTotalHt + montantTva;
+    const dateEmission = dto.dateEmission ? new Date(dto.dateEmission) : new Date();
+    const numero = await this.generateNextNoteNumero(entite.id, dateEmission.getFullYear());
+
+    return this.prisma.cabinetNoteHonoraires.create({
+      data: {
+        cabinetClientMandatId: mandat.id,
+        numero,
+        dateEmission,
+        montantTotalHt,
+        montantTva,
+        montantTotalTtc,
+        deviseCode: 'XOF',
+        statut: 'EMISE',
+        lignes: { create: lignes },
       },
       include: { lignes: true, mandat: true },
     });

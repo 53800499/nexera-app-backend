@@ -25,6 +25,7 @@ import { HonorairesService } from './honoraires.service';
 import {
   CreateCabinetNoteHonorairesDto,
   CreateCabinetTempsPasseDto,
+  CreateNoteFromTempsDto,
   UpdateCabinetNoteHonorairesDto,
   UpdateCabinetTempsPasseDto,
 } from '../dto/honoraires.dto';
@@ -131,6 +132,16 @@ export class HonorairesController {
     @Body() dto: CreateCabinetNoteHonorairesDto,
   ) {
     return this.honorairesService.createNoteHonoraires(req.user.tenantId, dto);
+  }
+
+  @Post('notes/from-temps')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Générer une note d’honoraires depuis les temps passés facturables' })
+  createNoteFromTemps(
+    @Request() req: { user: { tenantId: string } },
+    @Body() dto: CreateNoteFromTempsDto,
+  ) {
+    return this.honorairesService.createNoteFromTemps(req.user.tenantId, dto);
   }
 
   @Patch('notes/:id')

@@ -97,10 +97,10 @@ export class CreateCabinetNoteHonorairesDto {
   @IsNotEmpty()
   cabinetClientMandatId: string;
 
-  @ApiProperty({ example: 'HON-2026-0001' })
+  @ApiPropertyOptional({ example: 'HON-2026-00001 (généré automatiquement si omis)' })
   @IsString()
-  @IsNotEmpty()
-  numero: string;
+  @IsOptional()
+  numero?: string;
 
   @ApiProperty({ example: '2026-02-01' })
   @IsDateString()
@@ -140,6 +140,30 @@ export class CreateCabinetNoteHonorairesDto {
   @ValidateNested({ each: true })
   @Type(() => CreateCabinetNoteHonorairesLigneDto)
   lignes: CreateCabinetNoteHonorairesLigneDto[];
+}
+
+export class CreateNoteFromTempsDto {
+  @ApiProperty({ description: 'ID du mandat client' })
+  @IsUUID()
+  @IsNotEmpty()
+  cabinetClientMandatId: string;
+
+  @ApiProperty({ example: 25000, description: 'Taux horaire HT en XOF' })
+  @IsNumber()
+  @Min(1)
+  @IsNotEmpty()
+  tauxHoraire: number;
+
+  @ApiPropertyOptional({ example: 18, default: 18 })
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  tauxTva?: number;
+
+  @ApiPropertyOptional({ example: '2026-02-01' })
+  @IsDateString()
+  @IsOptional()
+  dateEmission?: string;
 }
 
 export class UpdateCabinetNoteHonorairesDto {
