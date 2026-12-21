@@ -42,7 +42,7 @@ export class ProfileController {
     notFound: AuthMessages.PROFILE_NOT_FOUND,
   })
   getProfile(@Request() req: { user: JwtPayload }) {
-    return this.profileService.getProfile(req.user.sub);
+    return this.profileService.getProfile(req.user.sub, req.user);
   }
 
   @Patch()

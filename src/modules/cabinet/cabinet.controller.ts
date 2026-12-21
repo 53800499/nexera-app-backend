@@ -239,7 +239,7 @@ export class CabinetController {
   @Permissions('cabinet.read')
   @ApiOperation({ summary: 'Valider définitivement une écriture comptable en attente sur un dossier client' })
   validateCompanyEcriture(
-    @Request() req: { user: { tenantId: string; id?: string } },
+    @Request() req: { user: { tenantId: string; sub?: string; id?: string; email?: string } },
     @Param('companyTenantId') companyTenantId: string,
     @Param('ecritureId') ecritureId: string,
   ) {
@@ -247,7 +247,7 @@ export class CabinetController {
       req.user.tenantId,
       companyTenantId,
       ecritureId,
-      req.user.id,
+      req.user,
     );
   }
 
@@ -268,7 +268,7 @@ export class CabinetController {
   @Permissions('cabinet.read')
   @ApiOperation({ summary: 'Apposer le visa cabinet en 1 clic sur une liasse fiscale du dossier client' })
   viserCompanyLiasse(
-    @Request() req: { user: { tenantId: string } },
+    @Request() req: { user: { tenantId: string; sub?: string; id?: string; email?: string } },
     @Param('companyTenantId') companyTenantId: string,
     @Param('liasseId') liasseId: string,
   ) {
@@ -276,6 +276,7 @@ export class CabinetController {
       req.user.tenantId,
       companyTenantId,
       liasseId,
+      req.user,
     );
   }
 
@@ -289,6 +290,22 @@ export class CabinetController {
     return this.cabinetService.getCompanyPayroll(
       req.user.tenantId,
       companyTenantId,
+    );
+  }
+
+  @Post('companies/:companyTenantId/enter-workspace')
+  @Permissions('cabinet.read')
+  @ApiOperation({
+    summary: 'Basculer en Mode Tenue de Dossier (accès écriture Comptabilité, Fiscalité & Paie du client)',
+  })
+  enterCompanyWorkspace(
+    @Request() req: { user: { tenantId: string; sub?: string; id?: string; email?: string } },
+    @Param('companyTenantId') companyTenantId: string,
+  ) {
+    return this.cabinetService.enterCompanyWorkspace(
+      req.user.tenantId,
+      companyTenantId,
+      req.user,
     );
   }
 }

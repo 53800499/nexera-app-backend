@@ -3,7 +3,9 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
 import { TenantType } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { CabinetMessages } from './constants/cabinet-messages';
@@ -20,7 +22,10 @@ import {
 
 @Injectable()
 export class CabinetService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly jwtService?: JwtService,
+  ) {}
 
   private async assertCabinetTenant(cabinetTenantId: string) {
     const cabinet = await this.prisma.tenant.findUnique({
@@ -583,13 +588,24 @@ export class CabinetService {
     cabinetTenantId: string,
     companyTenantId: string,
     ecritureId: string,
-    userId?: string,
+    actor?: { sub?: string; id?: string; email?: string },
   ) {
     await this.assertCabinetAccess(
       cabinetTenantId,
       companyTenantId,
       CABINET_SCOPE_PERMISSIONS.ACCOUNTING_READ,
     );
+
+    const actorHab = await this.resolveCabinetActorHabilitation(
+      cabinetTenantId,
+      companyTenantId,
+      actor || {},
+    );
+    if (!['VALIDATION', 'SIGNATURE'].includes(actorHab.niveau)) {
+      throw new ForbiddenException(
+        `Votre habilitation cabinet (${actorHab.roleLabel} — ${actorHab.niveau}) ne permet pas la validation définitive. Soumettez cette écriture à un Collaborateur Senior ou un Associé.`,
+      );
+    }
 
     const ecriture = await (this.prisma as any).comptaEcriture.findFirst({
       where: { id: ecritureId, tenantId: companyTenantId },
@@ -614,12 +630,13 @@ export class CabinetService {
       ecriture.numEcriture ||
       `${codeJournal}-${annee}-${String(Date.now()).slice(-5)}`;
 
+    const actorId = actor?.sub || actor?.id || cabinetTenantId;
     const updated = await (this.prisma as any).comptaEcriture.update({
       where: { id: ecriture.id },
       data: {
         statut: 'VALIDEE',
         numEcriture,
-        validePar: userId || cabinetTenantId,
+        validePar: actorId,
       },
     });
 
@@ -628,8 +645,8 @@ export class CabinetService {
         data: {
           ecritureId: ecriture.id,
           decision: 'VALIDEE',
-          decidePar: userId || cabinetTenantId,
-          commentaire: 'Validée par le cabinet comptable en révision',
+          decidePar: actorId,
+          commentaire: `Validée en révision par ${actorHab.collaborateurNom} (${actorHab.roleLabel})`,
         },
       })
       .catch(() => {});
@@ -687,12 +704,24 @@ export class CabinetService {
     cabinetTenantId: string,
     companyTenantId: string,
     liasseId: string,
+    actor?: { sub?: string; id?: string; email?: string },
   ) {
     await this.assertCabinetAccess(
       cabinetTenantId,
       companyTenantId,
       CABINET_SCOPE_PERMISSIONS.TAX_READ,
     );
+
+    const actorHab = await this.resolveCabinetActorHabilitation(
+      cabinetTenantId,
+      companyTenantId,
+      actor || {},
+    );
+    if (actorHab.niveau !== 'SIGNATURE') {
+      throw new ForbiddenException(
+        `Le visa légal de la liasse fiscale est réservé au niveau SIGNATURE (Associé / Expert-Comptable). Votre niveau actuel : ${actorHab.roleLabel} (${actorHab.niveau}).`,
+      );
+    }
 
     const liasse = await (this.prisma as any).taxLiasseFiscale.findUnique({
       where: { id: liasseId },
@@ -764,6 +793,295 @@ export class CabinetService {
     };
   }
 
+  /**
+   * Résout le collaborateur cabinet et son niveau d'habilitation effectif sur un dossier client
+   * (habilitation spécifique au mandat prioritaire sur le niveau par défaut du rôle).
+   */
+  private async resolveCabinetActorHabilitation(
+    cabinetTenantId: string,
+    companyTenantId: string,
+    actor: { sub?: string; id?: string; email?: string },
+  ) {
+    const entite = await this.prisma.cabinetEntite.findUnique({
+      where: { tenantId: cabinetTenantId },
+    });
+    if (!entite) {
+      return {
+        entite: null,
+        mandat: null,
+        collaborateur: null,
+        roleCode: 'ASSOCIE',
+        roleLabel: 'Associé / Administrateur Cabinet',
+        niveau: 'SIGNATURE' as 'CONSULTATION' | 'ANNOTATION' | 'VALIDATION' | 'SIGNATURE',
+        collaborateurNom: actor.email || 'Administrateur Cabinet',
+      };
+    }
+
+    const [mandat, collaborateur] = await Promise.all([
+      this.prisma.cabinetClientMandat.findFirst({
+        where: {
+          cabinetEntiteId: entite.id,
+          clientTenantId: companyTenantId,
+          isDeleted: false,
+        },
+      }),
+      this.prisma.cabinetCollaborateur.findFirst({
+        where: {
+          cabinetEntiteId: entite.id,
+          isDeleted: false,
+          OR: [
+            ...(actor.sub || actor.id ? [{ userId: actor.sub || actor.id }] : []),
+            ...(actor.email ? [{ email: actor.email }] : []),
+          ],
+        },
+        include: {
+          role: true,
+          habilitations: { where: { isDeleted: false } },
+        },
+      }),
+    ]);
+
+    if (!collaborateur) {
+      return {
+        entite,
+        mandat,
+        collaborateur: null,
+        roleCode: 'ASSOCIE',
+        roleLabel: 'Associé / Administrateur Cabinet',
+        niveau: 'SIGNATURE' as 'CONSULTATION' | 'ANNOTATION' | 'VALIDATION' | 'SIGNATURE',
+        collaborateurNom: actor.email || 'Administrateur Cabinet',
+      };
+    }
+
+    const habDossier = mandat
+      ? collaborateur.habilitations.find((h) => h.cabinetClientMandatId === mandat.id)
+      : null;
+
+    const roleCode = (collaborateur.role?.code || 'COLLABORATEUR').toUpperCase();
+    const isRestrictedRole = ['STAGIAIRE', 'COLLABORATEUR_JUNIOR', 'ASSISTANT'].includes(roleCode);
+
+    if (isRestrictedRole && mandat && !habDossier) {
+      throw new ForbiddenException(
+        `Vous n'êtes pas habilité sur ce dossier client (${collaborateur.role?.libelle || roleCode}). ` +
+          `Demandez à un Associé ou Chef de mission de vous affecter ce dossier dans Cabinet → Collaborateurs.`,
+      );
+    }
+
+    const niveau = (habDossier?.niveauAcces ||
+      collaborateur.role?.niveauHabilitationDefaut ||
+      'CONSULTATION') as 'CONSULTATION' | 'ANNOTATION' | 'VALIDATION' | 'SIGNATURE';
+
+    return {
+      entite,
+      mandat,
+      collaborateur,
+      roleCode,
+      roleLabel: collaborateur.role?.libelle || 'Collaborateur Cabinet',
+      niveau,
+      collaborateurNom: collaborateur.nomPrenoms || actor.email || 'Collaborateur Cabinet',
+    };
+  }
+
+  private buildPermissionsForCabinetNiveau(
+    niveau: 'CONSULTATION' | 'ANNOTATION' | 'VALIDATION' | 'SIGNATURE',
+  ): string[] {
+    const readOnly = [
+      'compta.read',
+      'compta.plan.read',
+      'compta.ecritures.read',
+      'compta.grandlivre.read',
+      'compta.balance.read',
+      'compta.etats.read',
+      'compta.audit.read',
+      'fiscalite.read',
+      'rh.read',
+      'invoices.read',
+      'payments.read',
+      'clients.read',
+      'ndf.read',
+      'stock.read',
+      'reports.read',
+      'settings.read',
+    ];
+
+    if (niveau === 'CONSULTATION') {
+      return readOnly;
+    }
+
+    // Stagiaire / Junior (ANNOTATION) : saisie brouillon & préparation, JAMAIS de validation définitive / clôture / visa
+    const preparation = [
+      ...readOnly,
+      'compta.write',
+      'compta.ecritures.write',
+      'compta.lettrage.execute',
+      'fiscalite.write',
+      'rh.timesheets.manage',
+      'rh.leaves.request',
+    ];
+
+    if (niveau === 'ANNOTATION') {
+      return preparation;
+    }
+
+    // Senior (VALIDATION) : préparation + validation écritures, rapprochement, TVA/IS/FEC, calcul paie (hors clôture & visa liasse final)
+    const validation = [
+      ...preparation,
+      'compta.plan.write',
+      'compta.ecritures.validate',
+      'compta.rapprochement.manage',
+      'compta.etats.generate',
+      'compta.fec.export',
+      'fiscalite.tva.manage',
+      'fiscalite.is.manage',
+      'fiscalite.fec.export',
+      'fiscalite.controles.manage',
+      'rh.contracts.manage',
+      'rh.leaves.validate',
+      'rh.payroll.calculate',
+      'rh.declarations.manage',
+      'rh.accounting.export',
+    ];
+
+    if (niveau === 'VALIDATION') {
+      return validation;
+    }
+
+    // Associé / Signataire (SIGNATURE) : tenue complète, clôture d'exercice, visa liasse & validation paie
+    return [
+      'manage:compta',
+      'fiscalite.read',
+      'fiscalite.write',
+      'fiscalite.tva.manage',
+      'fiscalite.is.manage',
+      'fiscalite.liasse.manage',
+      'fiscalite.fec.export',
+      'fiscalite.controles.manage',
+      'fiscalite.baremes.validate',
+      'manage:rh',
+      'invoices.read',
+      'payments.read',
+      'clients.read',
+      'ndf.read',
+      'stock.read',
+      'reports.read',
+      'settings.read',
+    ];
+  }
+
+  /**
+   * Mode Tenue de Dossier : bascule sécurisée d'un collaborateur cabinet
+   * sur l'espace comptable/fiscal/paie d'une entreprise cliente qui a accordé FULL_MANAGEMENT,
+   * avec permissions strictement bornées par son rôle et son habilitation sur le dossier (Associé / Senior / Junior / Stagiaire / Assistant).
+   */
+  async enterCompanyWorkspace(
+    cabinetTenantId: string,
+    companyTenantId: string,
+    actor: { sub?: string; id?: string; email?: string },
+  ) {
+    await this.assertCabinetAccess(
+      cabinetTenantId,
+      companyTenantId,
+      CABINET_SCOPE_PERMISSIONS.FULL_MANAGEMENT,
+    );
+
+    if (!this.jwtService) {
+      throw new BadRequestException(
+        'Service de génération de session temporaire indisponible.',
+      );
+    }
+
+    const company = await this.prisma.tenant.findUnique({
+      where: { id: companyTenantId },
+      select: { id: true, name: true, type: true },
+    });
+    if (!company) {
+      throw new NotFoundException(CabinetMessages.INVALID_COMPANY);
+    }
+
+    const actorHab = await this.resolveCabinetActorHabilitation(
+      cabinetTenantId,
+      companyTenantId,
+      actor,
+    );
+
+    const scopedPermissions = this.buildPermissionsForCabinetNiveau(actorHab.niveau);
+
+    const payload = {
+      sub: actor.sub || actor.id || cabinetTenantId,
+      email: actor.email || 'cabinet@nexera.app',
+      tenantId: company.id,
+      tenantType: 'company',
+      roles: [`CABINET_${actorHab.roleCode}`],
+      permissions: scopedPermissions,
+      actingAsCabinetTenantId: cabinetTenantId,
+      actingCompanyName: company.name,
+      actingCabinetRoleCode: actorHab.roleCode,
+      actingCabinetRoleLabel: actorHab.roleLabel,
+      actingCabinetNiveau: actorHab.niveau,
+      actingCollaborateurNom: actorHab.collaborateurNom,
+    };
+
+    const accessToken = this.jwtService.sign(payload, { expiresIn: '2h' });
+    const expiresAt = Date.now() + 2 * 60 * 60 * 1000;
+
+    // 1. Traçabilité déontologique côté Cabinet
+    try {
+      if (actorHab.mandat && actorHab.collaborateur) {
+        await (this.prisma as any).cabinetJournalAccesConfidentialite.create({
+          data: {
+            cabinetClientMandatId: actorHab.mandat.id,
+            collaborateurId: actorHab.collaborateur.id,
+            moduleConsulte: 'M3_COMPTABILITE',
+            objetConsulte: `Mode Tenue Dossier — ${company.name} (${actorHab.roleLabel} / ${actorHab.niveau})`,
+            actionEffectuee: 'ENTREE_MODE_TENUE_DOSSIER',
+          },
+        });
+      }
+    } catch {
+      // Ne pas bloquer si le journal déontologique n'est pas initialisé
+    }
+
+    // 2. Traçabilité côté Entreprise (Journal d'Audit Comptable)
+    try {
+      await (this.prisma as any).comptaJournalAudit.create({
+        data: {
+          tenantId: company.id,
+          utilisateurId: actor.sub || actor.id || cabinetTenantId,
+          module: 'CABINET_TENUE',
+          action: 'ENTREE_MODE_TENUE_DOSSIER',
+          entiteType: 'Tenant',
+          entiteId: company.id,
+          detailsJson: {
+            cabinetTenantId,
+            collaborateurNom: actorHab.collaborateurNom,
+            collaborateurEmail: actor.email || null,
+            roleCabinet: actorHab.roleCode,
+            roleLibelle: actorHab.roleLabel,
+            niveauHabilitation: actorHab.niveau,
+          },
+        },
+      });
+    } catch {
+      // Ne pas bloquer l'accès si le journal d'audit comptable n'est pas disponible
+    }
+
+    return {
+      accessToken,
+      expiresAt,
+      company: {
+        id: company.id,
+        name: company.name,
+      },
+      actingAsCabinetTenantId: cabinetTenantId,
+      actingCabinetRoleCode: actorHab.roleCode,
+      actingCabinetRoleLabel: actorHab.roleLabel,
+      actingCabinetNiveau: actorHab.niveau,
+      actingCollaborateurNom: actorHab.collaborateurNom,
+      permissions: scopedPermissions,
+      roles: [`CABINET_${actorHab.roleCode}`],
+    };
+  }
+
   private async assertCabinetAccess(
     cabinetTenantId: string,
     companyTenantId: string,
@@ -804,6 +1122,9 @@ export class CabinetService {
       }
       if (requiredPermission === CABINET_SCOPE_PERMISSIONS.PAYROLL_READ) {
         throw new ForbiddenException(CabinetMessages.SCOPE_PAYROLL_DENIED);
+      }
+      if (requiredPermission === CABINET_SCOPE_PERMISSIONS.FULL_MANAGEMENT) {
+        throw new ForbiddenException(CabinetMessages.SCOPE_FULL_MANAGEMENT_DENIED);
       }
       throw new ForbiddenException(CabinetMessages.SCOPE_INVOICES_DENIED);
     }

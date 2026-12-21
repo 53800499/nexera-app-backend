@@ -29,5 +29,7 @@ export const CabinetMessages = {
     "L'entreprise n'a pas autorisé l'accès à la fiscalité pour ce dossier.",
   SCOPE_PAYROLL_DENIED:
     "L'entreprise n'a pas autorisé l'accès à la paie pour ce dossier.",
+  SCOPE_FULL_MANAGEMENT_DENIED:
+    "L'entreprise n'a pas autorisé la tenue complète (comptabilité, fiscalité & paie en écriture) pour ce dossier.",
   PERMISSIONS_UPDATED: 'Les droits du cabinet ont été mis à jour.',
 } as const;

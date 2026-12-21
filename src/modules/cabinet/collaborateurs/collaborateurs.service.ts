@@ -75,6 +75,11 @@ export class CollaborateursService {
             niveauHabilitationDefaut: CabinetNiveauHabilitation.ANNOTATION,
           },
           {
+            code: 'STAGIAIRE',
+            libelle: 'Stagiaire comptable (Saisie brouillon uniquement)',
+            niveauHabilitationDefaut: CabinetNiveauHabilitation.ANNOTATION,
+          },
+          {
             code: 'ASSISTANT',
             libelle: 'Assistant administratif / Suivi pièces',
             niveauHabilitationDefaut: CabinetNiveauHabilitation.CONSULTATION,
@@ -83,6 +88,20 @@ export class CollaborateursService {
         skipDuplicates: true,
       });
 
+      roles = await this.prisma.cabinetRole.findMany({
+        where: { isDeleted: false },
+        orderBy: { code: 'asc' },
+      });
+    } else if (!roles.some((r) => r.code === 'STAGIAIRE')) {
+      await this.prisma.cabinetRole
+        .create({
+          data: {
+            code: 'STAGIAIRE',
+            libelle: 'Stagiaire comptable (Saisie brouillon uniquement)',
+            niveauHabilitationDefaut: CabinetNiveauHabilitation.ANNOTATION,
+          },
+        })
+        .catch(() => {});
       roles = await this.prisma.cabinetRole.findMany({
         where: { isDeleted: false },
         orderBy: { code: 'asc' },

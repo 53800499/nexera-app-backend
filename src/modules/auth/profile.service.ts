@@ -36,7 +36,16 @@ export class ProfileService {
     private readonly settingsService: SettingsService,
   ) {}
 
-  async getProfile(userId: string) {
+  async getProfile(
+    userId: string,
+    jwtUser?: {
+      tenantId?: string;
+      actingAsCabinetTenantId?: string;
+      actingCompanyName?: string;
+      roles?: string[];
+      permissions?: string[];
+    },
+  ) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       include: this.userInclude,
@@ -46,9 +55,14 @@ export class ProfileService {
       throw new NotFoundException(AuthMessages.PROFILE_NOT_FOUND);
     }
 
+    const effectiveTenantId =
+      jwtUser?.actingAsCabinetTenantId && jwtUser?.tenantId
+        ? jwtUser.tenantId
+        : user.tenantId;
+
     const [settings, cabinetEntite, cabinetCollaborateur] = await Promise.all([
-      user.tenantId
-        ? this.settingsService.getTenantSettings(user.tenantId).catch(() => ({
+      effectiveTenantId
+        ? this.settingsService.getTenantSettings(effectiveTenantId).catch(() => ({
             legalName: null,
             tradeName: null,
             primaryCurrency: 'XOF',
@@ -60,10 +74,10 @@ export class ProfileService {
             primaryCurrency: 'XOF',
             companyEmail: null,
           }),
-      user.tenant?.type === 'cabinet' && user.tenantId
+      !jwtUser?.actingAsCabinetTenantId && user.tenant?.type === 'cabinet' && user.tenantId
         ? this.prisma.cabinetEntite.findUnique({ where: { tenantId: user.tenantId } })
         : null,
-      user.tenant?.type === 'cabinet'
+      !jwtUser?.actingAsCabinetTenantId && user.tenant?.type === 'cabinet'
         ? this.prisma.cabinetCollaborateur.findFirst({
             where: {
               OR: [{ userId: user.id }, { email: user.email }],
@@ -74,7 +88,24 @@ export class ProfileService {
         : null,
     ]);
 
-    return this.toProfileResponse(user, settings, cabinetEntite, cabinetCollaborateur);
+    const profile = this.toProfileResponse(user, settings, cabinetEntite, cabinetCollaborateur);
+
+    if (jwtUser?.actingAsCabinetTenantId && jwtUser?.tenantId) {
+      return {
+        ...profile,
+        tenantId: jwtUser.tenantId,
+        tenant: {
+          ...profile.tenant,
+          id: jwtUser.tenantId,
+          name: jwtUser.actingCompanyName || profile.tenant?.name,
+          type: 'company',
+        },
+        roles: jwtUser.roles?.length ? jwtUser.roles : profile.roles,
+        permissions: jwtUser.permissions?.length ? jwtUser.permissions : profile.permissions,
+      };
+    }
+
+    return profile;
   }
 
   async updateProfile(userId: string, dto: UpdateProfileDto) {

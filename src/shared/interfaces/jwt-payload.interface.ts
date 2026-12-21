@@ -11,4 +11,10 @@ export interface JwtPayload {
   isAssistanceSession?: boolean;
   ticketRef?: string;
   justification?: string;
+  actingAsCabinetTenantId?: string;
+  actingCompanyName?: string;
+  actingCabinetRoleCode?: string;
+  actingCabinetRoleLabel?: string;
+  actingCabinetNiveau?: string;
+  actingCollaborateurNom?: string;
 }

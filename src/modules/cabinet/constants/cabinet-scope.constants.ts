@@ -5,6 +5,7 @@ export const CABINET_SCOPE_PERMISSIONS = {
   ACCOUNTING_READ: 'cabinet.scope.accounting.read',
   TAX_READ: 'cabinet.scope.tax.read',
   PAYROLL_READ: 'cabinet.scope.payroll.read',
+  FULL_MANAGEMENT: 'cabinet.scope.full_management',
 } as const;
 
 export type CabinetScopePermissionCode =
