@@ -9,6 +9,7 @@ import {
   ArbitrerCabinetConflitInteretDto,
   CreateCabinetConflitInteretDto,
   LogCabinetAccesSecretProDto,
+  UpsertCabinetKycDossierDto,
 } from '../dto/deontologie.dto';
 import { TenantType } from '@prisma/client';
 
@@ -226,5 +227,60 @@ export class DeontologieService {
     });
 
     return { success: true, logId: log.id };
+  }
+
+  // DOSSIERS KYC / LBC-FT (OECCA)
+  async listKycDossiers(cabinetTenantId: string) {
+    const entite = await this.getOrCreateCabinetEntite(cabinetTenantId);
+    return (this.prisma as any).cabinetKycDossier.findMany({
+      where: { cabinetEntiteId: entite.id },
+      orderBy: { updatedAt: 'desc' },
+    });
+  }
+
+  async upsertKycDossier(
+    cabinetTenantId: string,
+    verifiePar: string | null,
+    dto: UpsertCabinetKycDossierDto,
+  ) {
+    const entite = await this.getOrCreateCabinetEntite(cabinetTenantId);
+    const mandat = await this.prisma.cabinetClientMandat.findFirst({
+      where: { id: dto.cabinetClientMandatId, cabinetEntiteId: entite.id },
+    });
+    if (!mandat) {
+      throw new NotFoundException('Mandat client introuvable.');
+    }
+
+    return (this.prisma as any).cabinetKycDossier.upsert({
+      where: { cabinetClientMandatId: mandat.id },
+      create: {
+        cabinetEntiteId: entite.id,
+        cabinetClientMandatId: mandat.id,
+        dirigeantNom: dto.dirigeantNom.trim(),
+        pieceIdentiteType: dto.pieceIdentiteType || 'CIP',
+        pieceIdentiteNumero: dto.pieceIdentiteNumero?.trim() || null,
+        beneficiairesEffectifs: dto.beneficiairesEffectifs.trim(),
+        ifuClient: dto.ifuClient?.trim() || null,
+        rccmClient: dto.rccmClient?.trim() || null,
+        niveauRisqueLbcFt: dto.niveauRisqueLbcFt || 'FAIBLE',
+        statutKyc: dto.statutKyc || 'CONFORME',
+        dateVerification: new Date(),
+        verifiePar,
+        notes: dto.notes?.trim() || null,
+      },
+      update: {
+        dirigeantNom: dto.dirigeantNom.trim(),
+        pieceIdentiteType: dto.pieceIdentiteType || 'CIP',
+        pieceIdentiteNumero: dto.pieceIdentiteNumero?.trim() || null,
+        beneficiairesEffectifs: dto.beneficiairesEffectifs.trim(),
+        ifuClient: dto.ifuClient?.trim() || null,
+        rccmClient: dto.rccmClient?.trim() || null,
+        niveauRisqueLbcFt: dto.niveauRisqueLbcFt || 'FAIBLE',
+        statutKyc: dto.statutKyc || 'CONFORME',
+        dateVerification: new Date(),
+        verifiePar,
+        notes: dto.notes?.trim() || null,
+      },
+    });
   }
 }

@@ -25,6 +25,7 @@ import {
   ArbitrerCabinetConflitInteretDto,
   CreateCabinetConflitInteretDto,
   LogCabinetAccesSecretProDto,
+  UpsertCabinetKycDossierDto,
 } from '../dto/deontologie.dto';
 
 @ApiTags('cabinet-deontologie')
@@ -96,6 +97,28 @@ export class DeontologieController {
     return this.deontologieService.logAccesSecretPro(
       req.user.tenantId,
       req.user.id || null,
+      dto,
+    );
+  }
+
+  // DOSSIER KYC / LBC-FT (OECCA)
+  @Get('kyc')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Lister les dossiers KYC / LBC-FT du cabinet' })
+  listKyc(@Request() req: { user: { tenantId: string } }) {
+    return this.deontologieService.listKycDossiers(req.user.tenantId);
+  }
+
+  @Post('kyc')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Créer ou mettre à jour un dossier KYC / LBC-FT pour un mandat client' })
+  upsertKyc(
+    @Request() req: { user: { tenantId: string; email?: string; id?: string } },
+    @Body() dto: UpsertCabinetKycDossierDto,
+  ) {
+    return this.deontologieService.upsertKycDossier(
+      req.user.tenantId,
+      req.user.email || req.user.id || null,
       dto,
     );
   }
