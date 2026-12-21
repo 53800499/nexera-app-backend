@@ -6850,3 +6850,60 @@ model PlatformSetting {
 
   @@map("platform_settings")
 }
+
+
+// =========================================================================
+// MODULE IMMOBILISATIONS & AMORTISSEMENTS (SYSCOHADA CLASSE 2) — V1.5
+// =========================================================================
+
+model FixedAsset {
+  id                  String                   @id @default(uuid())
+  tenantId            String                   @map("tenant_id")
+  code                String                   @map("code")
+  name                String                   @map("name")
+  category            String                   @default("MATERIEL_BUREAU_INFO") @map("category")
+  acquisitionDate     DateTime                 @map("acquisition_date")
+  serviceDate         DateTime                 @map("service_date")
+  acquisitionValue    Float                    @map("acquisition_value")
+  residualValue       Float                    @default(0) @map("residual_value")
+  usefulLifeYears     Int                      @default(5) @map("useful_life_years")
+  depreciationMethod  String                   @default("LINEAIRE") @map("depreciation_method")
+  assetAccount        String                   @default("244200") @map("asset_account")
+  depreciationAccount String                   @default("284400") @map("depreciation_account")
+  expenseAccount      String                   @default("681300") @map("expense_account")
+  location            String?                  @map("location")
+  serialNumber        String?                  @map("serial_number")
+  supplierName        String?                  @map("supplier_name")
+  status              String                   @default("ACTIVE") @map("status")
+  disposalDate        DateTime?                @map("disposal_date")
+  disposalAmount      Float?                   @map("disposal_amount")
+  notes               String?                  @map("notes")
+  createdBy           String?                  @map("created_by")
+  createdAt           DateTime                 @default(now()) @map("created_at")
+  updatedAt           DateTime                 @updatedAt @map("updated_at")
+
+  depreciations       FixedAssetDepreciation[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId, status, category])
+  @@map("fixed_assets")
+}
+
+model FixedAssetDepreciation {
+  id                 String     @id @default(uuid())
+  fixedAssetId       String     @map("fixed_asset_id")
+  fiscalYear         Int        @map("fiscal_year")
+  openingVnc         Float      @map("opening_vnc")
+  annualAmount       Float      @map("annual_amount")
+  cumulatedAmount    Float      @map("cumulated_amount")
+  closingVnc         Float      @map("closing_vnc")
+  status             String     @default("PLANNED") @map("status")
+  accountingEntryId  String?    @map("accounting_entry_id")
+  postedAt           DateTime?  @map("posted_at")
+
+  asset              FixedAsset @relation(fields: [fixedAssetId], references: [id], onDelete: Cascade)
+
+  @@unique([fixedAssetId, fiscalYear])
+  @@index([fiscalYear, status])
+  @@map("fixed_asset_depreciations")
+}
