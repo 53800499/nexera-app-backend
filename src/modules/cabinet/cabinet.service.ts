@@ -657,9 +657,18 @@ export class CabinetService {
 
     const codeJournal = ecriture.journal?.codeJournal || 'OD';
     const annee = new Date(ecriture.dateEcriture).getFullYear();
-    const numEcriture =
-      ecriture.numEcriture ||
-      `${codeJournal}-${annee}-${String(Date.now()).slice(-5)}`;
+    let numEcriture = ecriture.numEcriture;
+    if (!numEcriture) {
+      const existingCount = await (this.prisma as any).comptaEcriture.count({
+        where: {
+          tenantId: companyTenantId,
+          exerciceId: ecriture.exerciceId,
+          journalId: ecriture.journalId,
+          numEcriture: { not: null },
+        },
+      });
+      numEcriture = `${codeJournal}-${annee}-${String(existingCount + 1).padStart(5, '0')}`;
+    }
 
     const actorId = actor?.sub || actor?.id || cabinetTenantId;
     const updated = await (this.prisma as any).comptaEcriture.update({
@@ -667,17 +676,17 @@ export class CabinetService {
       data: {
         statut: 'VALIDEE',
         numEcriture,
-        validePar: actorId,
+        modifiePar: actorId,
+        versionVerrou: { increment: 1 },
       },
     });
 
-    await (this.prisma as any).comptaValidation
+    await (this.prisma as any).comptaValidationHistorique
       .create({
         data: {
           ecritureId: ecriture.id,
           decision: 'VALIDEE',
           decidePar: actorId,
-          commentaire: `Validée en révision par ${actorHab.collaborateurNom} (${actorHab.roleLabel})`,
         },
       })
       .catch(() => {});
