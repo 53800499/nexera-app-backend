@@ -328,6 +328,13 @@ export class PlatformController {
     return this.opsService.listCrons();
   }
 
+  @Post('crons/:id/run')
+  @Post('monitoring/crons/:id/run')
+  @ApiOperation({ summary: 'Exécuter manuellement une tâche de supervision (cron)' })
+  async runCron(@Param('id') id: string, @Request() req: any, @Ip() ip: string) {
+    return this.opsService.runCron(id, this.getAdminUser(req), ip);
+  }
+
   @Get('external-services')
   @Get('monitoring/external-services')
   @ApiOperation({ summary: 'État de santé des services externes (Brevo, DB, Storage)' })

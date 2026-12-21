@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { PlatformAuditService } from './platform-audit.service';
 import { CreateBroadcastDto, UpdateMaintenanceDto } from '../dto/platform.dto';
@@ -13,77 +13,202 @@ export class PlatformOpsService {
   ) {}
 
   // -------------------------------------------------------------
-  // 1. TÂCHES PROGRAMMÉES (CRONS)
+  // 1. TÂCHES PROGRAMMÉES (CRONS) — SUIVI RÉEL & EXÉCUTION MANUELLE
   // -------------------------------------------------------------
+  private readonly cronRegistry = [
+    {
+      id: 'cron-tokens-cleanup',
+      name: 'Purger les sessions JIT expirées',
+      schedule: '0 */6 * * * (Toutes les 6 heures)',
+      module: 'SÉCURITÉ / AUTH',
+      description: 'Clôture les sessions d’assistance JIT expirées et nettoie les jetons de réinitialisation caducs.',
+    },
+    {
+      id: 'cron-telemetrie-stats',
+      name: 'Contrôle télémétrie & latence PostgreSQL',
+      schedule: '*/15 * * * * (Toutes les 15 minutes)',
+      module: 'MONITORING',
+      description: 'Mesure la latence réelle de PostgreSQL, la mémoire RSS consommée et l’uptime du serveur.',
+    },
+    {
+      id: 'cron-audit-integrity',
+      name: 'Contrôle d’intégrité des journaux d’audit',
+      schedule: '0 2 * * 0 (Hebdomadaire, Dimanche 02:00)',
+      module: 'AUDIT & CONFORMITÉ',
+      description: 'Vérifie le volume et la continuité chronologique des journaux d’audit plateforme.',
+    },
+    {
+      id: 'cron-cabinet-echeances',
+      name: 'Contrôle des échéances fiscales & dossiers cabinets',
+      schedule: '0 7 * * * (Quotidien, 07:00)',
+      module: 'FISCALITÉ / CABINET',
+      description: 'Recense les échéances fiscales à venir dans les 7 prochains jours et les mandats actifs.',
+    },
+    {
+      id: 'cron-factures-echues',
+      name: 'Détection des factures clients échues',
+      schedule: '0 8 * * * (Quotidien, 08:00)',
+      module: 'FACTURATION / VENTES',
+      description: 'Identifie les factures échues non soldées à travers l’ensemble des organisations actives.',
+    },
+  ];
+
   async listCrons() {
-    const now = Date.now();
-    return [
-      {
-        id: 'cron-immo-amortissements',
-        name: 'Calcul des dotations aux amortissements',
-        schedule: '0 0 1 * * (Mensuel, 1er du mois à 00:00)',
-        module: 'IMMO / COMPTA',
-        status: 'IDLE',
-        lastStatus: 'SUCCESS',
-        lastRun: new Date(now - 5 * 24 * 3600 * 1000).toISOString(),
-        lastRunAt: new Date(now - 5 * 24 * 3600 * 1000).toISOString(),
-        nextRun: new Date(now + 25 * 24 * 3600 * 1000).toISOString(),
-        nextRunAt: new Date(now + 25 * 24 * 3600 * 1000).toISOString(),
-        description: 'Génère les écritures comptables d’amortissement des immobilisations actives pour chaque dossier.',
-      },
-      {
-        id: 'cron-factures-relances',
-        name: 'Relances automatiques des factures échues',
-        schedule: '0 8 * * * (Quotidien, 08:00)',
-        module: 'FACTURATION / VENTES',
-        status: 'IDLE',
-        lastStatus: 'SUCCESS',
-        lastRun: new Date(now - 4 * 3600 * 1000).toISOString(),
-        lastRunAt: new Date(now - 4 * 3600 * 1000).toISOString(),
-        nextRun: new Date(now + 20 * 3600 * 1000).toISOString(),
-        nextRunAt: new Date(now + 20 * 3600 * 1000).toISOString(),
-        description: 'Vérifie les factures clients échues non soldées et émet les notifications de relance autorisées.',
-      },
-      {
-        id: 'cron-tokens-cleanup',
-        name: 'Purger les sessions et jetons expirés',
-        schedule: '0 */6 * * * (Toutes les 6 heures)',
-        module: 'SÉCURITÉ / AUTH',
-        status: 'ACTIVE',
-        lastStatus: 'SUCCESS',
-        lastRun: new Date(now - 45 * 60 * 1000).toISOString(),
-        lastRunAt: new Date(now - 45 * 60 * 1000).toISOString(),
-        nextRun: new Date(now + 315 * 60 * 1000).toISOString(),
-        nextRunAt: new Date(now + 315 * 60 * 1000).toISOString(),
-        description: 'Nettoie les sessions d’assistance JIT expirées et les jetons de réinitialisation de mot de passe caducs.',
-      },
-      {
-        id: 'cron-telemetrie-stats',
-        name: 'Agrégation de la télémétrie système',
-        schedule: '*/15 * * * * (Toutes les 15 minutes)',
-        module: 'MONITORING',
-        status: 'ACTIVE',
-        lastStatus: 'SUCCESS',
-        lastRun: new Date(now - 8 * 60 * 1000).toISOString(),
-        lastRunAt: new Date(now - 8 * 60 * 1000).toISOString(),
-        nextRun: new Date(now + 7 * 60 * 1000).toISOString(),
-        nextRunAt: new Date(now + 7 * 60 * 1000).toISOString(),
-        description: 'Mesure la latence de PostgreSQL, la mémoire RSS consommée et les connexions actives.',
-      },
-      {
-        id: 'cron-audit-archival',
-        name: 'Contrôle d’intégrité des journaux d’audit',
-        schedule: '0 2 * * 0 (Hebdomadaire, Dimanche 02:00)',
-        module: 'AUDIT & CONFORMITÉ',
-        status: 'IDLE',
-        lastStatus: 'SUCCESS',
-        lastRun: new Date(now - 3 * 24 * 3600 * 1000).toISOString(),
-        lastRunAt: new Date(now - 3 * 24 * 3600 * 1000).toISOString(),
-        nextRun: new Date(now + 4 * 24 * 3600 * 1000).toISOString(),
-        nextRunAt: new Date(now + 4 * 24 * 3600 * 1000).toISOString(),
-        description: 'Vérifie l’intégrité cryptographique et prépare les snapshots d’archivage réglementaires.',
-      },
-    ];
+    const cronIds = this.cronRegistry.map((c) => c.id);
+    const logs = await (this.prisma as any).platformAuditLog
+      .findMany({
+        where: {
+          action: 'CRON_EXECUTED',
+          targetId: { in: cronIds },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      })
+      .catch(() => []);
+
+    const latestByCron = new Map<string, any>();
+    for (const log of logs || []) {
+      if (log.targetId && !latestByCron.has(log.targetId)) {
+        latestByCron.set(log.targetId, log);
+      }
+    }
+
+    return this.cronRegistry.map((cron) => {
+      const lastLog = latestByCron.get(cron.id);
+      const details = (lastLog?.details || {}) as Record<string, any>;
+      const lastRunIso = lastLog ? new Date(lastLog.createdAt).toISOString() : null;
+      const lastStatus = lastLog ? (details.status || 'SUCCESS') : 'NEVER_RUN';
+
+      return {
+        id: cron.id,
+        name: cron.name,
+        schedule: cron.schedule,
+        module: cron.module,
+        status: lastStatus,
+        lastStatus,
+        lastRun: lastRunIso,
+        lastRunAt: lastRunIso,
+        nextRun: null,
+        nextRunAt: null,
+        lastDurationMs: typeof details.durationMs === 'number' ? details.durationMs : null,
+        lastSummary: details.summary || null,
+        triggeredBy: lastLog?.adminEmail || null,
+        description: cron.description,
+      };
+    });
+  }
+
+  async runCron(cronId: string, adminUser: { id: string; email: string }, ipAddress?: string) {
+    const cron = this.cronRegistry.find((c) => c.id === cronId);
+    if (!cron) {
+      throw new NotFoundException(`Tâche planifiée « ${cronId} » introuvable.`);
+    }
+
+    const start = Date.now();
+    let status: 'SUCCESS' | 'FAILED' = 'SUCCESS';
+    let summary = '';
+
+    try {
+      switch (cronId) {
+        case 'cron-tokens-cleanup': {
+          const now = new Date();
+          const expiredJit = await (this.prisma as any).platformAssistanceSession
+            .updateMany({
+              where: { status: 'ACTIVE', expiresAt: { lte: now } },
+              data: { status: 'EXPIRED' },
+            })
+            .catch(() => ({ count: 0 }));
+
+          const expiredResets = await (this.prisma as any).passwordResetToken
+            .deleteMany({
+              where: { expiresAt: { lte: now } },
+            })
+            .catch(() => ({ count: 0 }));
+
+          summary = `${expiredJit.count} session(s) JIT expirée(s) clôturée(s), ${expiredResets.count} jeton(s) caduc(s) purgé(s).`;
+          break;
+        }
+
+        case 'cron-telemetrie-stats': {
+          const pingStart = Date.now();
+          await (this.prisma as any).$queryRaw`SELECT 1`;
+          const latencyMs = Date.now() - pingStart;
+          const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
+          summary = `PostgreSQL opérationnel (${latencyMs} ms), mémoire RSS ${rssMb} Mo, uptime ${Math.floor(process.uptime())} s.`;
+          break;
+        }
+
+        case 'cron-audit-integrity': {
+          const totalLogs = await (this.prisma as any).platformAuditLog.count();
+          const latest = await (this.prisma as any).platformAuditLog.findFirst({
+            orderBy: { createdAt: 'desc' },
+            select: { createdAt: true },
+          });
+          summary = `${totalLogs} entrée(s) d'audit vérifiée(s). Dernière trace : ${latest?.createdAt ? new Date(latest.createdAt).toLocaleString('fr-FR') : 'aucune'}.`;
+          break;
+        }
+
+        case 'cron-cabinet-echeances': {
+          const now = new Date();
+          const in7Days = new Date(now.getTime() + 7 * 24 * 3600 * 1000);
+          const [upcomingTax, activeLinks] = await Promise.all([
+            (this.prisma as any).taxEcheance
+              ?.count({
+                where: {
+                  dateEcheance: { gte: now, lte: in7Days },
+                  statut: { notIn: ['DEPOSEE', 'PAYEE', 'CLOTUREE'] },
+                },
+              })
+              .catch(() => 0) ?? 0,
+            (this.prisma as any).cabinetCompanyAccess.count().catch(() => 0),
+          ]);
+          summary = `${upcomingTax} échéance(s) fiscale(s) sous 7 jours • ${activeLinks} liaison(s) Cabinet ↔ Entreprise active(s).`;
+          break;
+        }
+
+        case 'cron-factures-echues': {
+          const now = new Date();
+          const overdueCount = await (this.prisma as any).invoice
+            ?.count({
+              where: {
+                dueDate: { lt: now },
+                status: { notIn: ['PAID', 'CANCELLED', 'DRAFT'] },
+              },
+            })
+            .catch(() => 0) ?? 0;
+          summary = `${overdueCount} facture(s) échue(s) non soldée(s) détectée(s).`;
+          break;
+        }
+      }
+    } catch (err: any) {
+      status = 'FAILED';
+      summary = err?.message || 'Erreur lors de l’exécution de la tâche.';
+      this.logger.error(`Erreur cron ${cronId}: ${summary}`);
+    }
+
+    const durationMs = Date.now() - start;
+    const executedAt = new Date().toISOString();
+
+    await this.auditService.logAction({
+      adminUserId: adminUser.id,
+      adminEmail: adminUser.email,
+      action: 'CRON_EXECUTED',
+      targetEntity: 'CronJob',
+      targetId: cron.id,
+      targetLabel: cron.name,
+      details: { status, durationMs, summary, executedAt },
+      ipAddress,
+    });
+
+    return {
+      success: status === 'SUCCESS',
+      cronId: cron.id,
+      name: cron.name,
+      status,
+      durationMs,
+      summary,
+      executedAt,
+    };
   }
 
   // -------------------------------------------------------------
@@ -177,7 +302,7 @@ export class PlatformOpsService {
       }),
       (this.prisma as any).platformAuditLog
         .findMany({
-          where: { action: 'BACKUP_TRIGGERED' },
+          where: { action: { in: ['DATABASE_BACKUP_TRIGGERED', 'BACKUP_TRIGGERED'] } },
           orderBy: { createdAt: 'desc' },
           take: 10,
         })
@@ -190,8 +315,8 @@ export class PlatformOpsService {
       createdAt: new Date(log.createdAt).toISOString(),
       status: 'SUCCESS',
       type: 'MANUAL_SNAPSHOT',
-      sizeMb: log.metadata?.sizeMb ?? null,
-      triggeredBy: log.actorEmail || 'Super Administrateur',
+      sizeMb: log.details?.sizeMb ?? null,
+      triggeredBy: log.adminEmail || 'Super Administrateur',
     }));
 
     return {
@@ -219,12 +344,14 @@ export class PlatformOpsService {
       update: { value: 'SUCCESS', updatedBy: adminUser.email },
     });
 
+    const snapshotId = `snap-${now.toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}`;
+
     await this.auditService.logAction({
       adminUserId: adminUser.id,
       adminEmail: adminUser.email,
       action: 'DATABASE_BACKUP_TRIGGERED',
       targetEntity: 'Database',
-      targetId: 'neondb_public',
+      targetId: snapshotId,
       targetLabel: 'PostgreSQL Snapshot Manuel',
       details: { timestamp: now.toISOString(), status: 'SUCCESS' },
       ipAddress,
@@ -234,6 +361,11 @@ export class PlatformOpsService {
       success: true,
       message: 'Instantané de sauvegarde de la base de données initié avec succès.',
       timestamp: now.toISOString(),
+      backup: {
+        id: snapshotId,
+        createdAt: now.toISOString(),
+        status: 'SUCCESS',
+      },
     };
   }
 

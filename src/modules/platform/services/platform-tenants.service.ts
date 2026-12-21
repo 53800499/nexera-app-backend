@@ -70,7 +70,7 @@ export class PlatformTenantsService {
         cabinetInviteCode: t.cabinetInviteCode,
         maxUsers: t.maxUsers ?? 10,
         storageLimitGb: t.storageLimitGb ?? 5,
-        activeModules: t.activeModules || ['COMPTA', 'FACTURATION', 'CRM', 'RH', 'IMMO', 'TRESORERIE'],
+        activeModules: t.activeModules || ['billing', 'accounting', 'tax', 'hr', 'expenses', 'stock', 'crm'],
         usersCount: t._count?.users || 0,
         createdAt: t.createdAt,
       })),
@@ -108,16 +108,18 @@ export class PlatformTenantsService {
           orderBy: { createdAt: 'asc' },
         },
         cabinetLinks: {
+          orderBy: { createdAt: 'desc' },
           include: {
             companyTenant: {
-              select: { id: true, name: true },
+              select: { id: true, name: true, status: true, type: true },
             },
           },
         },
         companyLinks: {
+          orderBy: { createdAt: 'desc' },
           include: {
             cabinetTenant: {
-              select: { id: true, name: true },
+              select: { id: true, name: true, status: true, type: true, cabinetInviteCode: true },
             },
           },
         },
@@ -144,6 +146,7 @@ export class PlatformTenantsService {
     return {
       ...tenant,
       status: tenant.status || 'ACTIVE',
+      usersCount: tenant._count?.users ?? tenant.users.length,
       users: tenant.users.map((u: any) => ({
         ...u,
         roles: u.roles.map((r: any) => r.role.code),
@@ -252,7 +255,9 @@ export class PlatformTenantsService {
     const hashedPassword = await bcrypt.hash(dto.adminPassword, 10);
     const defaultModules = dto.activeModules?.length
       ? dto.activeModules
-      : ['COMPTA', 'FACTURATION', 'CRM', 'RH', 'IMMO', 'TRESORERIE'];
+      : dto.type === 'cabinet'
+        ? ['cabinet', 'accounting', 'tax', 'billing']
+        : ['billing', 'accounting', 'tax', 'hr', 'expenses', 'stock', 'crm'];
 
     const newTenant = await (this.prisma as any).tenant.create({
       data: {
