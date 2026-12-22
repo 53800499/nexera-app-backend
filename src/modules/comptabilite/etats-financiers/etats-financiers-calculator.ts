@@ -108,6 +108,20 @@ export interface ExtraNotesData {
     unADeuxAns: number;
     plusDeDeuxAns: number;
   };
+  /** Ventilation des échéances fournisseurs issues des factures d'achat ouvertes (Note 17 cols F/G/H) */
+  echeancesFournisseurs?: {
+    unAnAuPlus: number;
+    unADeuxAns: number;
+    plusDeDeuxAns: number;
+  };
+  /** Synthèse registre des immobilisations (FixedAsset) pour enrichir Note 3A/3C/3D */
+  immobilisationsDetail?: {
+    totalBrut: number;
+    totalDotationsExercice: number;
+    nbActifs: number;
+    nbCessions: number;
+    plusMoinsValues: number;
+  };
   /** Historique multi-exercices (N-1 à N-4) pour Note 31 */
   historiqueExercices?: Array<{
     annee: number;
@@ -597,6 +611,7 @@ export function computeNotesSN(
         cloture: bilanN[ref]?.brut || 0,
       })),
       totalCloture: bilanN.AZ?.brut || 0,
+      immobilisationsDetail: extras.immobilisationsDetail || null,
     },
     'Note 3C': {
       lignes: ['AE', 'AF', 'AG', 'AH', 'AJ', 'AK', 'AL', 'AM', 'AN'].map((ref) => ({
@@ -764,6 +779,7 @@ export function computeNotesSN(
         rowPair('Fournisseurs, factures non parvenues (408)', ['408'], 'CREDIT_MINUS_DEBIT'),
         rowPair('Fournisseurs, avances et acomptes versés (409)', ['409']),
       ],
+      echeances: extras.echeancesFournisseurs || null,
     },
     'Note 18': {
       lignes: [

@@ -59,6 +59,8 @@ export class EtatsFinanciersService {
       bulletins,
       tresoLines,
       supplierLines,
+      purchaseInvoices,
+      fixedAssets,
     ] = await Promise.all([
       (this.prisma as any).invoice
         .findMany({
@@ -171,6 +173,21 @@ export class EtatsFinanciersService {
           take: 20,
         })
         .catch(() => []),
+      (this.prisma as any).purchaseInvoice
+        ?.findMany({
+          where: { tenantId, status: { in: ['VALIDATED', 'PARTIALLY_PAID'] } },
+          include: { supplier: { select: { name: true } } },
+          orderBy: { dueDate: 'asc' },
+          take: 50,
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).fixedAsset
+        ?.findMany({
+          where: { tenantId },
+          include: { depreciations: true },
+          take: 200,
+        })
+        .catch(() => []) ?? [],
     ]);
 
     let unAnAuPlus = 0;
@@ -195,12 +212,58 @@ export class EtatsFinanciersService {
       };
     });
 
-    const dettesFournisseurs = (supplierLines || []).map((l: any) => ({
-      date: l.ecriture?.dateEcriture ? new Date(l.ecriture.dateEcriture).toISOString().slice(0, 10) : '',
-      numero: l.ecriture?.numeroPiece || l.id?.slice(0, 8) || '',
-      fournisseur: l.compteAuxiliaire?.libelle || l.libelleLigne || l.ecriture?.libelle || 'Fournisseur',
-      montant: Number(l.montantCredit || 0),
-    }));
+    let fournUnAn = 0;
+    let fournUnADeux = 0;
+    let fournPlusDeux = 0;
+    const dettesFromAchats = (purchaseInvoices || [])
+      .map((pinv: any) => {
+        const restant = Math.max(0, Number(pinv.netAPayer || 0) - Number(pinv.amountPaid || 0));
+        if (restant <= 0) return null;
+        const due = pinv.dueDate ? new Date(pinv.dueDate) : dateCloture;
+        const diffJours = Math.abs((due.getTime() - dateCloture.getTime()) / msParJour);
+        if (diffJours <= 365) fournUnAn += restant;
+        else if (diffJours <= 730) fournUnADeux += restant;
+        else fournPlusDeux += restant;
+        return {
+          date: pinv.issueDate ? new Date(pinv.issueDate).toISOString().slice(0, 10) : '',
+          numero: pinv.internalNumber || pinv.supplierInvoiceRef || '',
+          fournisseur: pinv.supplier?.name || 'Fournisseur',
+          montant: Math.round(restant * 100) / 100,
+          datePaiement: pinv.dueDate ? new Date(pinv.dueDate).toISOString().slice(0, 10) : undefined,
+        };
+      })
+      .filter(Boolean);
+
+    const dettesFournisseurs =
+      dettesFromAchats.length > 0
+        ? dettesFromAchats
+        : (supplierLines || []).map((l: any) => ({
+            date: l.ecriture?.dateEcriture ? new Date(l.ecriture.dateEcriture).toISOString().slice(0, 10) : '',
+            numero: l.ecriture?.numeroPiece || l.id?.slice(0, 8) || '',
+            fournisseur: l.compteAuxiliaire?.libelle || l.libelleLigne || l.ecriture?.libelle || 'Fournisseur',
+            montant: Number(l.montantCredit || 0),
+          }));
+
+    const anneeEx = dateCloture.getFullYear();
+    let totalBrutImmo = 0;
+    let totalDotationsEx = 0;
+    let nbCessionsEx = 0;
+    let plusMoinsValuesEx = 0;
+    for (const fa of fixedAssets || []) {
+      if (fa.status === 'ACTIVE') {
+        totalBrutImmo += Number(fa.acquisitionValue || 0);
+      }
+      const depEx = (fa.depreciations || []).find((d: any) => Number(d.fiscalYear) === anneeEx);
+      if (depEx) totalDotationsEx += Number(depEx.annualAmount || 0);
+      if (fa.disposalDate && new Date(fa.disposalDate).getFullYear() === anneeEx) {
+        nbCessionsEx++;
+        const cumPosted = (fa.depreciations || [])
+          .filter((d: any) => d.status === 'POSTED')
+          .reduce((s: number, d: any) => s + Number(d.annualAmount || 0), 0);
+        const vnc = Math.max(0, Number(fa.acquisitionValue || 0) - cumPosted);
+        plusMoinsValuesEx += Number(fa.disposalAmount || 0) - vnc;
+      }
+    }
 
     const stockItems = (stockLevels || []).slice(0, 20).map((s: any) => {
       const q = Number(s.qtyOnHand || 0);
@@ -348,6 +411,24 @@ export class EtatsFinanciersService {
               unAnAuPlus: Math.round(unAnAuPlus * 100) / 100,
               unADeuxAns: Math.round(unADeuxAns * 100) / 100,
               plusDeDeuxAns: Math.round(plusDeDeuxAns * 100) / 100,
+            }
+          : undefined,
+      echeancesFournisseurs:
+        dettesFromAchats.length > 0
+          ? {
+              unAnAuPlus: Math.round(fournUnAn * 100) / 100,
+              unADeuxAns: Math.round(fournUnADeux * 100) / 100,
+              plusDeDeuxAns: Math.round(fournPlusDeux * 100) / 100,
+            }
+          : undefined,
+      immobilisationsDetail:
+        (fixedAssets || []).length > 0
+          ? {
+              totalBrut: Math.round(totalBrutImmo),
+              totalDotationsExercice: Math.round(totalDotationsEx),
+              nbActifs: (fixedAssets || []).filter((f: any) => f.status === 'ACTIVE').length,
+              nbCessions: nbCessionsEx,
+              plusMoinsValues: Math.round(plusMoinsValuesEx),
             }
           : undefined,
       infosFiscales: {

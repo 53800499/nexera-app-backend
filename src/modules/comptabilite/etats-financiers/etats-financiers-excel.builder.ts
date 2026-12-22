@@ -509,6 +509,13 @@ export class EtatsFinanciersExcelBuilder {
       { row: 15, valN: postesBilan.find((p) => p.ref === 'DJ')?.netN || 0, valN1: postesBilan.find((p) => p.ref === 'DJ')?.netN1 || 0 },
       { row: 20, valN: postesBilan.find((p) => p.ref === 'BH')?.netN || 0, valN1: postesBilan.find((p) => p.ref === 'BH')?.netN1 || 0 },
     ]);
+    const n17 = wb.getWorksheet('Note 17');
+    const ech17 = noteMap.get('Note 17')?.echeances;
+    if (n17 && ech17) {
+      setNum(n17, 'F15', ech17.unAnAuPlus || 0);
+      setNum(n17, 'G15', ech17.unADeuxAns || 0);
+      setNum(n17, 'H15', ech17.plusDeDeuxAns || 0);
+    }
     fillSimpleTable('Note 18', 'C', 'D', 'F', [
       ...fromLignes('Note 18', [11, 12, 13, 18, 20, 21]),
       { row: 16, ...sumNoteRows('Note 18', 'lignes', 0, 3) },
