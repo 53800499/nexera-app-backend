@@ -319,6 +319,9 @@ export class DashboardService {
       recentPurchasePayments,
       unpaidClientInvoices,
       unpaidPurchaseInvoices,
+      unpaidTvaDeclarations,
+      unpaidExpenseReports,
+      unpaidPayrollCycles,
     ] = await Promise.all([
       (this.prisma as any).comptaEcritureLigne
         ?.findMany({
@@ -361,6 +364,33 @@ export class DashboardService {
           include: { supplier: { select: { name: true } } },
           orderBy: { dueDate: 'asc' },
           take: 200,
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).fiscalTvaDeclaration
+        ?.findMany({
+          where: {
+            tenantId,
+            statut: { in: ['LIQUIDEE', 'DECLAREE', 'VALIDEE'] },
+          },
+          take: 50,
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).expenseReport
+        ?.findMany({
+          where: {
+            tenantId,
+            status: { in: ['APPROVED', 'VALIDATED'] },
+          },
+          take: 100,
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).rhCyclePaie
+        ?.findMany({
+          where: {
+            tenantId,
+            statut: { in: ['VALIDE', 'CLOTURE'] },
+          },
+          take: 24,
         })
         .catch(() => []) ?? [],
     ]);
@@ -460,6 +490,54 @@ export class DashboardService {
         tiers: pinv.supplier?.name || 'Fournisseur',
         dueDate: d.toISOString(),
         montant: Math.round(restant),
+      });
+    }
+
+    // Liaison Trésorerie <- Fiscalité (TVA liquidées non payées)
+    for (const tva of unpaidTvaDeclarations || []) {
+      const montant = Number(tva.tvaAPayer || tva.soldeAPayer || 0);
+      if (montant <= 0) continue;
+      const d = tva.dateEcheance ? new Date(tva.dateEcheance) : new Date(now.getTime() + 15 * 86400000);
+      const b = getBucket(d);
+      if (b) buckets[b].sorties += montant;
+      echeancesSorties.push({
+        id: tva.id,
+        reference: `TVA ${tva.periode || tva.mois || ''}/${tva.annee || ''}`.trim(),
+        tiers: 'Administration Fiscale (DGI)',
+        dueDate: d.toISOString(),
+        montant: Math.round(montant),
+      });
+    }
+
+    // Liaison Trésorerie <- Notes de Frais approuvées non remboursées
+    for (const ndf of unpaidExpenseReports || []) {
+      const montant = Number(ndf.totalAmount || ndf.montantTotal || 0);
+      if (montant <= 0) continue;
+      const d = ndf.updatedAt ? new Date(ndf.updatedAt) : now;
+      const b = getBucket(d);
+      if (b) buckets[b].sorties += montant;
+      echeancesSorties.push({
+        id: ndf.id,
+        reference: ndf.reference || `NDF-${String(ndf.id).slice(0, 6)}`,
+        tiers: 'Note de frais (Remboursement)',
+        dueDate: d.toISOString(),
+        montant: Math.round(montant),
+      });
+    }
+
+    // Liaison Trésorerie <- Cycles de Paie validés (masse salariale à décaisser)
+    for (const cyc of unpaidPayrollCycles || []) {
+      const montant = Number(cyc.totalNetAPayer || cyc.netAPayer || 0);
+      if (montant <= 0) continue;
+      const d = cyc.datePaiement ? new Date(cyc.datePaiement) : new Date(now.getTime() + 10 * 86400000);
+      const b = getBucket(d);
+      if (b) buckets[b].sorties += montant;
+      echeancesSorties.push({
+        id: cyc.id,
+        reference: `PAIE ${cyc.mois || ''}/${cyc.annee || ''}`.trim(),
+        tiers: 'Salaires & Charges sociales (RH)',
+        dueDate: d.toISOString(),
+        montant: Math.round(montant),
       });
     }
 
@@ -614,7 +692,7 @@ export class DashboardService {
     const soldeReel = Math.max(0, Number(body.soldeReelCompte || 0));
     const ecart = Math.round(soldeReel - Number(session.soldeTheorique || 0));
 
-    return (this.prisma as any).cashRegisterSession.update({
+    const closed = await (this.prisma as any).cashRegisterSession.update({
       where: { id: session.id },
       data: {
         soldeReelCompte: soldeReel,
@@ -625,5 +703,160 @@ export class DashboardService {
       },
       include: { movements: { orderBy: { createdAt: 'desc' }, take: 30 } },
     });
+
+    // Liaison automatique Clôture de Caisse / Mobile Money -> Comptabilité (571/521 & écart 658/758)
+    let accountingEntryId: string | null = null;
+    try {
+      const totalEntrees = Math.round(Number(session.totalEntrees || 0));
+      const totalSorties = Math.round(Number(session.totalSorties || 0));
+      if (totalEntrees > 0 || totalSorties > 0 || ecart !== 0) {
+        const closeDate = new Date();
+        const exercice = await (this.prisma as any).comptaExercice?.findFirst({
+          where: {
+            tenantId,
+            statut: 'OUVERT',
+            dateDebut: { lte: closeDate },
+            dateFin: { gte: closeDate },
+          },
+        });
+        if (exercice) {
+          const isMobile = session.typeCompte === 'MOBILE_MONEY';
+          const [periode, journal] = await Promise.all([
+            (this.prisma as any).comptaPeriode?.findFirst({
+              where: {
+                exerciceId: exercice.id,
+                dateDebut: { lte: closeDate },
+                dateFin: { gte: closeDate },
+              },
+            }),
+            (this.prisma as any).comptaJournal?.findFirst({
+              where: {
+                tenantId,
+                codeJournal: { in: isMobile ? ['BQ', 'BNQ', 'CA', 'OD'] : ['CA', 'CAI', 'OD'] },
+              },
+              orderBy: { codeJournal: 'asc' },
+            }),
+          ]);
+          if (periode && journal) {
+            const findAcc = async (prefixes: string[]) => {
+              for (const p of prefixes) {
+                const acc = await (this.prisma as any).comptaCompte?.findFirst({
+                  where: { tenantId, numeroCompte: { startsWith: p }, imputable: true },
+                  orderBy: { numeroCompte: 'asc' },
+                });
+                if (acc) return acc;
+              }
+              return null;
+            };
+            const caisseAcc = await findAcc(isMobile ? ['521', '53', '571'] : ['571', '57']);
+            const contrepartieAcc = await findAcc(['585', '58', '471', '411']);
+            const maliAcc = await findAcc(['658', '65']);
+            const boniAcc = await findAcc(['758', '75']);
+
+            const lignesData: any[] = [];
+            let ordre = 1;
+            if (caisseAcc && contrepartieAcc) {
+              if (totalEntrees > 0) {
+                lignesData.push(
+                  {
+                    ordre: ordre++,
+                    compteId: caisseAcc.id,
+                    libelleLigne: `Encaissements ${session.codeCaisse} (${session.libelle})`,
+                    montantDebit: totalEntrees,
+                    montantCredit: 0,
+                  },
+                  {
+                    ordre: ordre++,
+                    compteId: contrepartieAcc.id,
+                    libelleLigne: `Contrepartie encaissements ${session.codeCaisse}`,
+                    montantDebit: 0,
+                    montantCredit: totalEntrees,
+                  },
+                );
+              }
+              if (totalSorties > 0) {
+                lignesData.push(
+                  {
+                    ordre: ordre++,
+                    compteId: contrepartieAcc.id,
+                    libelleLigne: `Décaissements ${session.codeCaisse} (${session.libelle})`,
+                    montantDebit: totalSorties,
+                    montantCredit: 0,
+                  },
+                  {
+                    ordre: ordre++,
+                    compteId: caisseAcc.id,
+                    libelleLigne: `Sorties caisse ${session.codeCaisse}`,
+                    montantDebit: 0,
+                    montantCredit: totalSorties,
+                  },
+                );
+              }
+              if (ecart < 0 && maliAcc) {
+                const absEcart = Math.abs(ecart);
+                lignesData.push(
+                  {
+                    ordre: ordre++,
+                    compteId: maliAcc.id,
+                    libelleLigne: `Mali / Écart négatif de caisse ${session.codeCaisse}`,
+                    montantDebit: absEcart,
+                    montantCredit: 0,
+                  },
+                  {
+                    ordre: ordre++,
+                    compteId: caisseAcc.id,
+                    libelleLigne: `Régularisation écart caisse ${session.codeCaisse}`,
+                    montantDebit: 0,
+                    montantCredit: absEcart,
+                  },
+                );
+              } else if (ecart > 0 && boniAcc) {
+                lignesData.push(
+                  {
+                    ordre: ordre++,
+                    compteId: caisseAcc.id,
+                    libelleLigne: `Boni / Excédent de caisse ${session.codeCaisse}`,
+                    montantDebit: ecart,
+                    montantCredit: 0,
+                  },
+                  {
+                    ordre: ordre++,
+                    compteId: boniAcc.id,
+                    libelleLigne: `Régularisation excédent caisse ${session.codeCaisse}`,
+                    montantDebit: 0,
+                    montantCredit: ecart,
+                  },
+                );
+              }
+            }
+
+            if (lignesData.length >= 2) {
+              const entry = await (this.prisma as any).comptaEcriture.create({
+                data: {
+                  tenantId,
+                  exerciceId: exercice.id,
+                  periodeId: periode.id,
+                  journalId: journal.id,
+                  dateEcriture: closeDate,
+                  refPiece: `CAISSE-${session.codeCaisse}`,
+                  datePiece: closeDate,
+                  libelle: `Clôture ${session.typeCompte === 'MOBILE_MONEY' ? 'Mobile Money' : 'Caisse'} ${session.codeCaisse} (${session.libelle})`,
+                  statut: 'EN_ATTENTE_VALIDATION',
+                  origine: 'MANUELLE',
+                  saisiPar: tenantId,
+                  creePar: tenantId,
+                  lignes: { create: lignesData },
+                },
+              });
+              accountingEntryId = entry.id;
+            }
+          }
+        }
+      }
+    } catch {
+      // Ne bloque pas la clôture de caisse si aucun exercice comptable n'est ouvert
+    }
+
+    return { ...closed, accountingEntryId };
   }
 }

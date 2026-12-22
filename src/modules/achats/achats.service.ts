@@ -774,14 +774,102 @@ export class AchatsService {
       include: { supplier: true, lines: true, payments: true },
     });
 
+    // Liaison automatique Comptabilité & Trésorerie : Débit 4011 / Crédit 521 (ou 571 si Espèces)
+    let accountingEntryId: string | null = null;
+    try {
+      const payDate = new Date(dto.paymentDate);
+      const exercice = await (this.prisma as any).comptaExercice?.findFirst({
+        where: {
+          tenantId,
+          statut: 'OUVERT',
+          dateDebut: { lte: payDate },
+          dateFin: { gte: payDate },
+        },
+      });
+      if (exercice) {
+        const isCash = dto.method === 'ESPECES';
+        const [periode, journal] = await Promise.all([
+          (this.prisma as any).comptaPeriode?.findFirst({
+            where: {
+              exerciceId: exercice.id,
+              dateDebut: { lte: payDate },
+              dateFin: { gte: payDate },
+            },
+          }),
+          (this.prisma as any).comptaJournal?.findFirst({
+            where: {
+              tenantId,
+              codeJournal: { in: isCash ? ['CA', 'CAI', 'BQ', 'OD'] : ['BQ', 'BNQ', 'BAN', 'OD'] },
+            },
+            orderBy: { codeJournal: 'asc' },
+          }),
+        ]);
+        if (periode && journal) {
+          const findAcc = async (prefixes: string[]) => {
+            for (const p of prefixes) {
+              const acc = await (this.prisma as any).comptaCompte?.findFirst({
+                where: { tenantId, numeroCompte: { startsWith: p }, imputable: true },
+                orderBy: { numeroCompte: 'asc' },
+              });
+              if (acc) return acc;
+            }
+            return null;
+          };
+          const supplierAcc = await findAcc([invoice.supplier?.compteComptable || '4011', '401']);
+          const tresoAcc = await findAcc(isCash ? ['571', '57'] : ['521', '52', '53', '571']);
+          if (supplierAcc && tresoAcc) {
+            const amountNum = Math.round(Number(dto.amount) * 100) / 100;
+            const entry = await (this.prisma as any).comptaEcriture.create({
+              data: {
+                tenantId,
+                exerciceId: exercice.id,
+                periodeId: periode.id,
+                journalId: journal.id,
+                dateEcriture: payDate,
+                refPiece: dto.reference?.trim() || invoice.internalNumber,
+                datePiece: payDate,
+                libelle: `Règlement fournisseur ${invoice.supplier?.name || ''} — ${invoice.internalNumber} (${dto.method})`,
+                statut: 'EN_ATTENTE_VALIDATION',
+                origine: 'MANUELLE',
+                saisiPar: userId || tenantId,
+                creePar: userId || tenantId,
+                lignes: {
+                  create: [
+                    {
+                      ordre: 1,
+                      compteId: supplierAcc.id,
+                      libelleLigne: `Règlement ${invoice.supplier?.name || ''} — ${invoice.supplierInvoiceRef}`,
+                      montantDebit: amountNum,
+                      montantCredit: 0,
+                    },
+                    {
+                      ordre: 2,
+                      compteId: tresoAcc.id,
+                      libelleLigne: `Décaissement ${dto.method} — ${invoice.internalNumber}`,
+                      montantDebit: 0,
+                      montantCredit: amountNum,
+                    },
+                  ],
+                },
+              },
+            });
+            accountingEntryId = entry.id;
+          }
+        }
+      }
+    } catch (err: any) {
+      this.logger.warn(`Écriture règlement fournisseur ignorée : ${err?.message || err}`);
+    }
+
     return {
       success: true,
       message:
         newStatus === 'PAID'
-          ? `Règlement enregistré : facture ${invoice.internalNumber} soldée.`
-          : `Règlement partiel de ${Number(dto.amount).toLocaleString('fr-FR')} FCFA enregistré.`,
+          ? `Règlement enregistré : facture ${invoice.internalNumber} soldée${accountingEntryId ? ' et écriture comptable générée' : ''}.`
+          : `Règlement partiel de ${Number(dto.amount).toLocaleString('fr-FR')} FCFA enregistré${accountingEntryId ? ' (écriture comptable générée)' : ''}.`,
       payment,
       invoice: updatedInvoice,
+      accountingEntryId,
     };
   }
 

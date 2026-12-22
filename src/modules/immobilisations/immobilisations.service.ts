@@ -457,12 +457,136 @@ export class ImmobilisationsService {
       },
     });
 
+    // Liaison automatique Comptabilité & Note 3D : sortie d'actif SYSCOHADA (28* + 812 / 2* et 485 / 822)
+    let accountingEntryId: string | null = null;
+    try {
+      const dispDate = new Date(dto.disposalDate);
+      const exercice = await (this.prisma as any).comptaExercice?.findFirst({
+        where: {
+          tenantId,
+          statut: 'OUVERT',
+          dateDebut: { lte: dispDate },
+          dateFin: { gte: dispDate },
+        },
+      });
+      if (exercice) {
+        const [periode, journal] = await Promise.all([
+          (this.prisma as any).comptaPeriode?.findFirst({
+            where: {
+              exerciceId: exercice.id,
+              dateDebut: { lte: dispDate },
+              dateFin: { gte: dispDate },
+            },
+          }),
+          (this.prisma as any).comptaJournal?.findFirst({
+            where: { tenantId, codeJournal: { in: ['OD', 'AN'] } },
+            orderBy: { codeJournal: 'desc' },
+          }),
+        ]);
+        if (periode && journal) {
+          const findAcc = async (prefixes: string[]) => {
+            for (const p of prefixes) {
+              const acc = await (this.prisma as any).comptaCompte?.findFirst({
+                where: { tenantId, numeroCompte: { startsWith: p }, imputable: true },
+                orderBy: { numeroCompte: 'asc' },
+              });
+              if (acc) return acc;
+            }
+            return null;
+          };
+          const brutVal = Math.round(Number(asset.acquisitionValue || 0));
+          const amortVal = Math.round(cumulated);
+          const vncVal = Math.max(0, brutVal - amortVal);
+          const prixCession = Math.round(Number(dto.disposalAmount || 0));
+
+          const assetAcc = await findAcc([asset.assetAccount || '244', '24', '23', '21', '2']);
+          const amortAcc = await findAcc([asset.amortAccount || '284', '28']);
+          const vncAcc = await findAcc(['812', '811', '81']);
+          const creanceCessAcc = await findAcc(['485', '411', '521']);
+          const prodCessAcc = await findAcc(['822', '821', '82']);
+
+          const lignesData: any[] = [];
+          let ordre = 1;
+          if (assetAcc && brutVal > 0) {
+            if (amortAcc && amortVal > 0) {
+              lignesData.push({
+                ordre: ordre++,
+                compteId: amortAcc.id,
+                libelleLigne: `Reprise amort. cumulés — ${asset.code} ${asset.name}`,
+                montantDebit: amortVal,
+                montantCredit: 0,
+              });
+            }
+            if (vncAcc && vncVal > 0) {
+              lignesData.push({
+                ordre: ordre++,
+                compteId: vncAcc.id,
+                libelleLigne: `VNC sortie immobilisation — ${asset.code} ${asset.name}`,
+                montantDebit: vncVal,
+                montantCredit: 0,
+              });
+            }
+            if ((amortAcc && amortVal > 0) || (vncAcc && vncVal > 0)) {
+              const debitSortie = (amortAcc ? amortVal : 0) + (vncAcc ? vncVal : 0);
+              lignesData.push({
+                ordre: ordre++,
+                compteId: assetAcc.id,
+                libelleLigne: `Sortie immobilisation brut — ${asset.code} ${asset.name}`,
+                montantDebit: 0,
+                montantCredit: debitSortie,
+              });
+            }
+          }
+          if (prixCession > 0 && creanceCessAcc && prodCessAcc) {
+            lignesData.push({
+              ordre: ordre++,
+              compteId: creanceCessAcc.id,
+              libelleLigne: `Créance cession immobilisation — ${asset.code} ${asset.name}`,
+              montantDebit: prixCession,
+              montantCredit: 0,
+            });
+            lignesData.push({
+              ordre: ordre++,
+              compteId: prodCessAcc.id,
+              libelleLigne: `Produit de cession — ${asset.code} ${asset.name}`,
+              montantDebit: 0,
+              montantCredit: prixCession,
+            });
+          }
+
+          if (lignesData.length >= 2) {
+            const entry = await (this.prisma as any).comptaEcriture.create({
+              data: {
+                tenantId,
+                exerciceId: exercice.id,
+                periodeId: periode.id,
+                journalId: journal.id,
+                dateEcriture: dispDate,
+                refPiece: `CESS-${asset.code}`,
+                datePiece: dispDate,
+                libelle: `Sortie / Cession immobilisation ${asset.code} — ${asset.name}`,
+                statut: 'EN_ATTENTE_VALIDATION',
+                origine: 'MANUELLE',
+                saisiPar: tenantId,
+                creePar: tenantId,
+                lignes: { create: lignesData },
+              },
+            });
+            accountingEntryId = entry.id;
+          }
+        }
+      }
+    } catch (err: any) {
+      this.logger.warn(`Écriture cession immobilisation ignorée : ${err?.message || err}`);
+    }
+
     return {
       success: true,
       asset: updated,
       vnc,
       plusOuMoinsValue,
-      message: `Immobilisation « ${asset.name} » sortie de l'actif (${plusOuMoinsValue >= 0 ? 'Plus-value' : 'Moins-value'} : ${plusOuMoinsValue.toLocaleString('fr-FR')} FCFA).`,
+      accountingEntryId,
+      message: `Immobilisation « ${asset.name} » sortie de l'actif (${plusOuMoinsValue >= 0 ? 'Plus-value' : 'Moins-value'} : ${plusOuMoinsValue.toLocaleString('fr-FR')} FCFA)${accountingEntryId ? ' — écriture SYSCOHADA (Note 3D) générée.' : '.'}`,
     };
   }
 }
