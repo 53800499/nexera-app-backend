@@ -21,6 +21,8 @@ import {
   PublicCabinetInviteController,
 } from './suite/cabinet-suite.controller';
 import { CabinetSuiteService } from './suite/cabinet-suite.service';
+import { CabinetExpertEngineController } from './expert/cabinet-expert-engine.controller';
+import { CabinetExpertEngineService } from './expert/cabinet-expert-engine.service';
 
 @Module({
   imports: [
@@ -47,8 +49,9 @@ import { CabinetSuiteService } from './suite/cabinet-suite.service';
     CabinetAccessController,
     CabinetSuiteController,
     PublicCabinetInviteController,
+    CabinetExpertEngineController,
   ],
-  providers: [CabinetService, CabinetSuiteService],
+  providers: [CabinetService, CabinetSuiteService, CabinetExpertEngineService],
   exports: [
     CabinetService,
     PortefeuilleModule,

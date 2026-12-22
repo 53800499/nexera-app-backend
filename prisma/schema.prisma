@@ -7246,3 +7246,130 @@ model CabinetEmecefConfig {
 
   @@map("cabinet_emecef_configs")
 }
+
+// ----------------------------------------------------
+// SUITE EXPERT-COMPTABLE V2.4 (P0 / P1 / P2)
+// ----------------------------------------------------
+
+model CabinetPassageFiscal {
+  id                      String   @id @default(uuid())
+  cabinetTenantId         String   @map("cabinet_tenant_id")
+  companyTenantId         String   @map("company_tenant_id")
+  exerciceAnnee           Int      @map("exercice_annee")
+  resultatComptable       Float    @default(0) @map("resultat_comptable")
+  chiffreAffaires         Float    @default(0) @map("chiffre_affaires")
+  reintegrationsJson      Json     @default("[]") @map("reintegrations_json")
+  deductionsJson          Json     @default("[]") @map("deductions_json")
+  deficitsAnterieursJson  Json     @default("[]") @map("deficits_anterieurs_json")
+  resultatFiscal          Float    @default(0) @map("resultat_fiscal")
+  tauxIs                  Float    @default(30) @map("taux_is")
+  isCalcule               Float    @default(0) @map("is_calcule")
+  impotMinimumForfaitaire Float    @default(250000) @map("impot_minimum_forfaitaire")
+  isDu                    Float    @default(0) @map("is_du")
+  acomptesVerses          Float    @default(0) @map("acomptes_verses")
+  soldeIs                 Float    @default(0) @map("solde_is")
+  statut                  String   @default("BROUILLON") @map("statut")
+  visePar                 String?  @map("vise_par")
+  notes                   String?  @map("notes")
+  createdAt               DateTime @default(now()) @map("created_at")
+  updatedAt               DateTime @updatedAt @map("updated_at")
+
+  @@unique([cabinetTenantId, companyTenantId, exerciceAnnee])
+  @@index([cabinetTenantId, companyTenantId])
+  @@map("cabinet_passages_fiscaux")
+}
+
+model CabinetWorkpaper {
+  id                   String    @id @default(uuid())
+  cabinetTenantId      String    @map("cabinet_tenant_id")
+  companyTenantId      String    @map("company_tenant_id")
+  exerciceAnnee        Int       @map("exercice_annee")
+  typeItem             String    @default("WORKPAPER") @map("type_item") // WORKPAPER | CIRCULARISATION
+  cycleCode            String    @map("cycle_code")
+  compteNumero         String?   @map("compte_numero")
+  titre                String    @map("titre")
+  tiersNom             String?   @map("tiers_nom")
+  tiersEmail           String?   @map("tiers_email")
+  soldeComptable       Float     @default(0) @map("solde_comptable")
+  soldeConfirme        Float?    @map("solde_confirme")
+  ecart                Float     @default(0) @map("ecart")
+  pieceUrl             String?   @map("piece_url")
+  commentaire          String?   @map("commentaire")
+  statut               String    @default("EN_COURS") @map("statut") // EN_COURS | ENVOYEE | CONFIRMEE | ECART | VISE_COLLABORATEUR | VISE_ASSOCIE
+  viseCollaborateurPar String?   @map("vise_collaborateur_par")
+  viseAssociePar       String?   @map("vise_associe_par")
+  dateVisaAssocie      DateTime? @map("date_visa_associe")
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  @@index([cabinetTenantId, companyTenantId, exerciceAnnee])
+  @@map("cabinet_workpapers")
+}
+
+model CabinetAttestationScellee {
+  id                  String   @id @default(uuid())
+  cabinetTenantId     String   @map("cabinet_tenant_id")
+  companyTenantId     String   @map("company_tenant_id")
+  exerciceAnnee       Int      @map("exercice_annee")
+  typeMission         String   @default("PRESENTATION") @map("type_mission") // PRESENTATION | EXAMEN_LIMITE | AUDIT_LEGAL
+  numeroAttestation   String   @map("numero_attestation")
+  numeroOrdre         String?  @map("numero_ordre")
+  signataireNom       String   @map("signataire_nom")
+  reserveTexte        String?  @map("reserve_texte")
+  totalBilan          Float    @default(0) @map("total_bilan")
+  chiffreAffaires     Float    @default(0) @map("chiffre_affaires")
+  resultatNet         Float    @default(0) @map("resultat_net")
+  nbEcrituresValidees Int      @default(0) @map("nb_ecritures_validees")
+  sha256Hash          String   @map("sha256_hash")
+  statut              String   @default("EMISE") @map("statut")
+  dateEmission        DateTime @default(now()) @map("date_emission")
+  createdAt           DateTime @default(now()) @map("created_at")
+
+  @@index([cabinetTenantId, companyTenantId, exerciceAnnee])
+  @@map("cabinet_attestations_scellees")
+}
+
+model CabinetRegleBancaire {
+  id              String   @id @default(uuid())
+  cabinetTenantId String   @map("cabinet_tenant_id")
+  companyTenantId String   @map("company_tenant_id")
+  motCle          String   @map("mot_cle")
+  sens            String   @default("DEBIT") @map("sens") // DEBIT | CREDIT | TOUS
+  compteNumero    String   @map("compte_numero")
+  compteTvaNumero String?  @map("compte_tva_numero")
+  tauxTva         Float    @default(0) @map("taux_tva")
+  libelleAuto     String?  @map("libelle_auto")
+  actif           Boolean  @default(true) @map("actif")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@index([cabinetTenantId, companyTenantId])
+  @@map("cabinet_regles_bancaires")
+}
+
+model CabinetPiecePrecompta {
+  id                 String    @id @default(uuid())
+  cabinetTenantId    String    @map("cabinet_tenant_id")
+  companyTenantId    String    @map("company_tenant_id")
+  fichierNom         String    @map("fichier_nom")
+  fichierUrl         String?   @map("fichier_url")
+  fournisseurNom     String    @map("fournisseur_nom")
+  fournisseurIfu     String?   @map("fournisseur_ifu")
+  numeroFacture      String?   @map("numero_facture")
+  dateFacture        DateTime  @default(now()) @map("date_facture")
+  montantHt          Float     @default(0) @map("montant_ht")
+  montantTva         Float     @default(0) @map("montant_tva")
+  montantTtc         Float     @default(0) @map("montant_ttc")
+  compteChargeNumero String    @default("6011") @map("compte_charge_numero")
+  compteTvaNumero    String?   @default("4452") @map("compte_tva_numero")
+  compteTiersNumero  String    @default("4011") @map("compte_tiers_numero")
+  journalCode        String    @default("ACH") @map("journal_code")
+  statut             String    @default("A_TRAITER") @map("statut") // A_TRAITER | COMPTABILISEE | REJETEE
+  ecritureId         String?   @map("ecriture_id")
+  texteExtrait       String?   @map("texte_extrait")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  @@index([cabinetTenantId, companyTenantId, statut])
+  @@map("cabinet_pieces_precompta")
+}
