@@ -51,4 +51,13 @@ export class DashboardController {
       query,
     );
   }
+
+  @Get('tresorerie')
+  @Permissions('dashboard.read')
+  @ApiOperation({
+    summary: 'Trésorerie & Prévisionnel (Solde Classe 5, flux 30j et projection 30/60/90j)',
+  })
+  getTresorerie(@Request() req: { user: { tenantId: string } }) {
+    return this.dashboardService.getTresorerieForecast(req.user.tenantId);
+  }
 }

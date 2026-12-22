@@ -1,4 +1,5 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { PlatformAuditService } from './platform-audit.service';
 import { CreateBroadcastDto, UpdateMaintenanceDto } from '../dto/platform.dto';
@@ -209,6 +210,44 @@ export class PlatformOpsService {
       summary,
       executedAt,
     };
+  }
+
+  // Exécutions automatiques planifiées (@nestjs/schedule)
+  private async runScheduledCron(cronId: string) {
+    try {
+      await this.runCron(
+        cronId,
+        { id: 'system-scheduler', email: 'scheduler@nexera.erp' },
+        '127.0.0.1',
+      );
+    } catch (err: any) {
+      this.logger.error(`[Scheduler] Échec ${cronId}: ${err?.message}`);
+    }
+  }
+
+  @Cron('0 */6 * * *')
+  async scheduledTokensCleanup() {
+    await this.runScheduledCron('cron-tokens-cleanup');
+  }
+
+  @Cron('*/15 * * * *')
+  async scheduledTelemetrieStats() {
+    await this.runScheduledCron('cron-telemetrie-stats');
+  }
+
+  @Cron('0 2 * * 0')
+  async scheduledAuditIntegrity() {
+    await this.runScheduledCron('cron-audit-integrity');
+  }
+
+  @Cron('0 7 * * *')
+  async scheduledCabinetEcheances() {
+    await this.runScheduledCron('cron-cabinet-echeances');
+  }
+
+  @Cron('0 8 * * *')
+  async scheduledFacturesEchues() {
+    await this.runScheduledCron('cron-factures-echues');
   }
 
   // -------------------------------------------------------------

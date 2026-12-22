@@ -49,7 +49,7 @@ export class JournauxExercicesController {
 
   @Put('journaux/:id')
   @Permissions('compta.write')
-  @ApiOperation({ summary: 'Modifier un journal comptable (libellé, compte de trésorerie)' })
+  @ApiOperation({ summary: 'Modifier un journal comptable (code, libellé, type, compte de trésorerie)' })
   async updateJournal(
     @Request() req: any,
     @Param('id') id: string,

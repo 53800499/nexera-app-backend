@@ -697,6 +697,162 @@ export class CabinetService {
     };
   }
 
+  /**
+   * Feuilles Maîtresses de Révision par Cycles OHADA (Comparatif N vs N-1).
+   */
+  async getCompanyFeuillesMaitresses(cabinetTenantId: string, companyTenantId: string) {
+    await this.assertCabinetAccess(
+      cabinetTenantId,
+      companyTenantId,
+      CABINET_SCOPE_PERMISSIONS.ACCOUNTING_READ,
+    );
+
+    const exercices = await (this.prisma as any).comptaExercice.findMany({
+      where: { tenantId: companyTenantId },
+      orderBy: [{ dateDebut: 'desc' }],
+      take: 2,
+    });
+
+    const exerciceN = exercices[0] || null;
+    const exerciceN1 = exercices[1] || null;
+
+    if (!exerciceN) {
+      return { exerciceN: null, exerciceN1: null, cycles: [] };
+    }
+
+    const fetchLines = async (exerciceId?: string) => {
+      if (!exerciceId) return [];
+      return (this.prisma as any).comptaEcritureLigne.findMany({
+        where: {
+          ecriture: {
+            tenantId: companyTenantId,
+            exerciceId,
+            statut: 'VALIDEE',
+          },
+        },
+        include: {
+          compte: { select: { numeroCompte: true, libelle: true } },
+        },
+      });
+    };
+
+    const [lignesN, lignesN1] = await Promise.all([
+      fetchLines(exerciceN.id),
+      fetchLines(exerciceN1?.id),
+    ]);
+
+    const CYCLES: Array<{
+      code: string;
+      label: string;
+      prefixes: string[];
+      sensNormal: 'D' | 'C';
+    }> = [
+      { code: 'CAPITAUX', label: 'Capitaux Propres & Dettes Financières (Cl. 1)', prefixes: ['1'], sensNormal: 'C' },
+      { code: 'IMMOBILISATIONS', label: 'Immobilisations & Amortissements (Cl. 2)', prefixes: ['2'], sensNormal: 'D' },
+      { code: 'STOCKS', label: 'Stocks & En-cours (Cl. 3)', prefixes: ['3'], sensNormal: 'D' },
+      { code: 'FOURNISSEURS', label: 'Fournisseurs & Comptes Rattachés (40)', prefixes: ['40'], sensNormal: 'C' },
+      { code: 'CLIENTS', label: 'Clients & Comptes Rattachés (41)', prefixes: ['41'], sensNormal: 'D' },
+      { code: 'PERSONNEL', label: 'Personnel & Organismes Sociaux (42 / 43)', prefixes: ['42', '43'], sensNormal: 'C' },
+      { code: 'ETAT_FISCALITE', label: 'État, TVA, IS & Impôts (44)', prefixes: ['44'], sensNormal: 'C' },
+      { code: 'AUTRES_TIERS', label: 'Autres Tiers & Comptes de Régularisation (45-49)', prefixes: ['45', '46', '47', '48', '49'], sensNormal: 'D' },
+      { code: 'TRESORERIE', label: 'Trésorerie, Banques & Caisses (Cl. 5)', prefixes: ['5'], sensNormal: 'D' },
+      { code: 'CHARGES', label: 'Charges d’Exploitation & Financières (Cl. 6)', prefixes: ['6'], sensNormal: 'D' },
+      { code: 'PRODUITS', label: 'Produits & Chiffre d’Affaires (Cl. 7)', prefixes: ['7'], sensNormal: 'C' },
+    ];
+
+    const matchCycle = (num: string) => {
+      for (const c of CYCLES) {
+        if (c.prefixes.some((p) => num.startsWith(p))) return c;
+      }
+      return null;
+    };
+
+    type AccEntry = { numeroCompte: string; libelle: string; soldeN: number; soldeN1: number };
+    const cycleMap = new Map<
+      string,
+      {
+        code: string;
+        label: string;
+        soldeN: number;
+        soldeN1: number;
+        nbLignesN: number;
+        comptes: Map<string, AccEntry>;
+      }
+    >();
+    for (const c of CYCLES) {
+      cycleMap.set(c.code, {
+        code: c.code,
+        label: c.label,
+        soldeN: 0,
+        soldeN1: 0,
+        nbLignesN: 0,
+        comptes: new Map(),
+      });
+    }
+
+    const accumulate = (rows: any[], field: 'soldeN' | 'soldeN1') => {
+      for (const l of rows || []) {
+        const num = String(l.compte?.numeroCompte || '');
+        const c = matchCycle(num);
+        if (!c) continue;
+        const bucket = cycleMap.get(c.code)!;
+        const d = Number(l.montantDebit || 0);
+        const cr = Number(l.montantCredit || 0);
+        const signed = c.sensNormal === 'D' ? d - cr : cr - d;
+        bucket[field] += signed;
+        if (field === 'soldeN') bucket.nbLignesN++;
+        const acc = bucket.comptes.get(num) || {
+          numeroCompte: num,
+          libelle: l.compte?.libelle || num,
+          soldeN: 0,
+          soldeN1: 0,
+        };
+        acc[field] += signed;
+        bucket.comptes.set(num, acc);
+      }
+    };
+
+    accumulate(lignesN, 'soldeN');
+    accumulate(lignesN1, 'soldeN1');
+
+    const cycles = CYCLES.map((c) => {
+      const b = cycleMap.get(c.code)!;
+      const soldeN = Math.round(b.soldeN);
+      const soldeN1 = Math.round(b.soldeN1);
+      const variation = soldeN - soldeN1;
+      const variationPct =
+        soldeN1 !== 0 ? Math.round((variation / Math.abs(soldeN1)) * 1000) / 10 : null;
+      const comptes = Array.from(b.comptes.values())
+        .map((acc) => ({
+          numeroCompte: acc.numeroCompte,
+          libelle: acc.libelle,
+          soldeN: Math.round(acc.soldeN),
+          soldeN1: Math.round(acc.soldeN1),
+          variation: Math.round(acc.soldeN - acc.soldeN1),
+        }))
+        .sort((x, y) => x.numeroCompte.localeCompare(y.numeroCompte));
+
+      return {
+        code: b.code,
+        label: b.label,
+        soldeN,
+        soldeN1,
+        variation,
+        variationPct,
+        nbLignesN: b.nbLignesN,
+        comptes,
+      };
+    });
+
+    return {
+      exerciceN: { id: exerciceN.id, code: exerciceN.code, statut: exerciceN.statut },
+      exerciceN1: exerciceN1
+        ? { id: exerciceN1.id, code: exerciceN1.code, statut: exerciceN1.statut }
+        : null,
+      cycles,
+    };
+  }
+
   async getCompanyTax(cabinetTenantId: string, companyTenantId: string) {
     await this.assertCabinetAccess(
       cabinetTenantId,

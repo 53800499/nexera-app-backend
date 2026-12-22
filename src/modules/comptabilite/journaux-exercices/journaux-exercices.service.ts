@@ -75,10 +75,38 @@ export class JournauxExercicesService {
       throw new NotFoundException('Journal comptable introuvable.');
     }
 
+    let nextCodeJournal: string | undefined;
+    if (dto.codeJournal !== undefined) {
+      nextCodeJournal = dto.codeJournal.trim().toUpperCase();
+      if (!nextCodeJournal) {
+        throw new BadRequestException('Le code du journal est requis.');
+      }
+      if (nextCodeJournal !== journal.codeJournal) {
+        const existant = await (this.prisma as any).comptaJournal.findUnique({
+          where: {
+            tenantId_codeJournal: {
+              tenantId,
+              codeJournal: nextCodeJournal,
+            },
+          },
+        });
+        if (existant && existant.id !== id) {
+          throw new ConflictException(`Le journal ${nextCodeJournal} existe déjà.`);
+        }
+      }
+    }
+
+    const nextTypeJournal =
+      dto.typeJournal !== undefined
+        ? ((dto.typeJournal === 'OPERATIONS_DIVERSES' ? 'OD' : dto.typeJournal) as any)
+        : undefined;
+
     const updated = await (this.prisma as any).comptaJournal.update({
       where: { id },
       data: {
-        ...(dto.libelle ? { libelle: dto.libelle } : {}),
+        ...(nextCodeJournal !== undefined ? { codeJournal: nextCodeJournal } : {}),
+        ...(dto.libelle !== undefined && dto.libelle.trim() ? { libelle: dto.libelle.trim() } : {}),
+        ...(nextTypeJournal !== undefined ? { typeJournal: nextTypeJournal } : {}),
         ...(dto.compteTresorerieId !== undefined ? { compteTresorerieId: dto.compteTresorerieId || null } : {}),
         ...(dto.moduleSourceDefaut !== undefined ? { moduleSourceDefaut: dto.moduleSourceDefaut || null } : {}),
         modifiePar: userId,
@@ -89,7 +117,13 @@ export class JournauxExercicesService {
     await this.auditService.tracer(tenantId, 'PARAMETRAGE', 'MODIFICATION_JOURNAL', userId || 'SYSTEM', {
       entiteType: 'ComptaJournal',
       entiteId: id,
-      detailsJson: { codeJournal: journal.codeJournal, libelle: updated.libelle },
+      detailsJson: {
+        ancienCodeJournal: journal.codeJournal,
+        codeJournal: updated.codeJournal,
+        libelle: updated.libelle,
+        typeJournal: updated.typeJournal,
+        compteTresorerieId: updated.compteTresorerieId,
+      },
     }).catch(() => {});
 
     return updated;
