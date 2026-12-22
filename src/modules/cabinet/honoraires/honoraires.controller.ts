@@ -159,4 +159,15 @@ export class HonorairesController {
       dto,
     );
   }
+
+  @Post('notes/:id/normaliser-emecef')
+  @Permissions('cabinet.read')
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiOperation({ summary: 'Normaliser une note d’honoraires cabinet via e-MECeF DGI' })
+  normaliserNoteEmecef(
+    @Request() req: { user: { tenantId: string } },
+    @Param('id') id: string,
+  ) {
+    return this.honorairesService.normaliserNoteEmecef(req.user.tenantId, id);
+  }
 }

@@ -5,6 +5,7 @@ import { SettingsModule } from '../settings/settings.module';
 import { DocumentsModule } from '../documents/documents.module';
 import { InvoicesController } from './invoices.controller';
 import { RecurringInvoicesController } from './recurring-invoices.controller';
+import { PublicInvoicePortalController } from './public-invoice-portal.controller';
 import { InvoicesService } from './invoices.service';
 import { RecurringInvoicesService } from './recurring-invoices.service';
 import { RecurringInvoicesScheduler } from './recurring-invoices.scheduler';
@@ -17,7 +18,11 @@ import { InvoiceDomainEventHandler } from './handlers/invoice-domain-event.handl
 
 @Module({
   imports: [DatabaseModule, PaymentsModule, SettingsModule, DocumentsModule],
-  controllers: [InvoicesController, RecurringInvoicesController],
+  controllers: [
+    InvoicesController,
+    RecurringInvoicesController,
+    PublicInvoicePortalController,
+  ],
   providers: [
     InvoicesService,
     RecurringInvoicesService,

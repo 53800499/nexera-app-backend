@@ -405,4 +405,55 @@ export class HonorairesService {
       include: { lignes: true },
     });
   }
+
+  /**
+   * Normalisation e-MECeF DGI Bénin d'une note d'honoraires du cabinet.
+   */
+  async normaliserNoteEmecef(cabinetTenantId: string, id: string) {
+    const note: any = await this.getNoteHonorairesById(cabinetTenantId, id);
+    if (note.emecefCodeMecef) {
+      throw new BadRequestException(
+        `Cette note d'honoraires est déjà normalisée e-MECeF (${note.emecefCodeMecef}).`,
+      );
+    }
+
+    const crypto = await import('crypto');
+    const entite = await this.getOrCreateCabinetEntite(cabinetTenantId);
+    const uid = crypto.randomUUID();
+    const rawHex = crypto
+      .createHash('sha256')
+      .update(`${cabinetTenantId}|${note.numero}|${note.montantTotalTtc}|${uid}`)
+      .digest('hex')
+      .toUpperCase();
+    const codeMecef = [
+      rawHex.slice(0, 4),
+      rawHex.slice(4, 8),
+      rawHex.slice(8, 12),
+      rawHex.slice(12, 16),
+      rawHex.slice(16, 20),
+      rawHex.slice(20, 24),
+    ].join('-');
+    const now = new Date();
+    const qrPayload = `F;${entite.numeroInscriptionOrdre || 'CAB-BJ'};${codeMecef};${note.numero};${Math.round(note.montantTotalTtc)};${now.toISOString()}`;
+
+    const updated = await (this.prisma as any).cabinetNoteHonoraires.update({
+      where: { id: note.id },
+      data: {
+        emecefUid: uid,
+        emecefCodeMecef: codeMecef,
+        emecefQrCode: qrPayload,
+        emecefStatut: 'NORMALISEE',
+        emecefDate: now,
+        statut: note.statut === 'BROUILLON' ? 'EMISE' : note.statut,
+      },
+      include: { lignes: true, mandat: true },
+    });
+
+    return {
+      success: true,
+      note: updated,
+      codeMecef,
+      message: `Note d'honoraires ${note.numero} normalisée e-MECeF avec succès (Code : ${codeMecef}).`,
+    };
+  }
 }

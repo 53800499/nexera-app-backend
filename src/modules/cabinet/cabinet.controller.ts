@@ -110,6 +110,30 @@ export class CabinetController {
     return this.cabinetService.listLinkedCompanies(req.user.tenantId);
   }
 
+  @Get('invitations')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Lister les invitations d’onboarding client initiées par le cabinet' })
+  listClientInvitations(@Request() req: { user: { tenantId: string } }) {
+    return this.cabinetService.listClientInvitations(req.user.tenantId);
+  }
+
+  @Post('invitations')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Pré-créer un dossier client et générer une invitation d’onboarding dirigeant' })
+  createClientInvitation(
+    @Request() req: { user: { tenantId: string } },
+    @Body()
+    body: {
+      companyName: string;
+      contactName: string;
+      contactEmail: string;
+      ifu?: string;
+      permissions?: string[];
+    },
+  ) {
+    return this.cabinetService.createClientInvitation(req.user.tenantId, body);
+  }
+
   @Get('companies/:companyTenantId/invoices')
   @Permissions('cabinet.read')
   @ApiOperation({
