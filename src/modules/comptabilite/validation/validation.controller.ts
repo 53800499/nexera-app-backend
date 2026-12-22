@@ -14,6 +14,7 @@ import { PermissionsGuard } from '../../../common/guards/permissions.guard';
 import { Permissions } from '../../../common/decorators/permissions.decorator';
 import { ValidationDecisionDto, ValidationLotDto } from '../dto/compta.dto';
 import { ValidationService } from './validation.service';
+import { EcrituresService } from '../ecritures/ecritures.service';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 
 @ApiTags('compta-validation')
@@ -23,6 +24,7 @@ import { PrismaService } from '../../../infrastructure/database/prisma.service';
 export class ValidationController {
   constructor(
     private readonly validationService: ValidationService,
+    private readonly ecrituresService: EcrituresService,
     private readonly prisma: PrismaService,
   ) {}
 
@@ -42,7 +44,7 @@ export class ValidationController {
     if (journalId) where.journalId = journalId;
     if (exerciceId) where.exerciceId = exerciceId;
 
-    return (this.prisma as any).comptaEcriture.findMany({
+    const list = await (this.prisma as any).comptaEcriture.findMany({
       where,
       include: {
         journal: true,
@@ -56,6 +58,8 @@ export class ValidationController {
       },
       orderBy: { dateEcriture: 'asc' },
     });
+
+    return this.ecrituresService.enrichAuteursMeta(tenantId, list);
   }
 
   @Post(':id/decider')

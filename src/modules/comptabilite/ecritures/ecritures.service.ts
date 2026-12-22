@@ -162,7 +162,7 @@ export class EcrituresService {
     });
   }
 
-  private async enrichAuteursMeta(tenantId: string, list: any[]) {
+  async enrichAuteursMeta(tenantId: string, list: any[]) {
     if (!list || list.length === 0) return list;
 
     const rawIds = new Set<string>();
