@@ -39,7 +39,7 @@ export class ValidationController {
     if (!tenantId) return [];
     const where: any = {
       tenantId,
-      statut: { in: ['EN_ATTENTE_VALIDATION', 'BROUILLON'] },
+      statut: 'EN_ATTENTE_VALIDATION',
     };
     if (journalId) where.journalId = journalId;
     if (exerciceId) where.exerciceId = exerciceId;
