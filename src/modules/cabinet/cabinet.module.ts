@@ -16,6 +16,11 @@ import { HonorairesModule } from './honoraires/honoraires.module';
 import { CommunicationModule } from './communication/communication.module';
 import { DeontologieModule } from './deontologie/deontologie.module';
 import { CabinetDashboardModule } from './dashboard/cabinet-dashboard.module';
+import {
+  CabinetSuiteController,
+  PublicCabinetInviteController,
+} from './suite/cabinet-suite.controller';
+import { CabinetSuiteService } from './suite/cabinet-suite.service';
 
 @Module({
   imports: [
@@ -37,8 +42,13 @@ import { CabinetDashboardModule } from './dashboard/cabinet-dashboard.module';
     DeontologieModule,
     CabinetDashboardModule,
   ],
-  controllers: [CabinetController, CabinetAccessController],
-  providers: [CabinetService],
+  controllers: [
+    CabinetController,
+    CabinetAccessController,
+    CabinetSuiteController,
+    PublicCabinetInviteController,
+  ],
+  providers: [CabinetService, CabinetSuiteService],
   exports: [
     CabinetService,
     PortefeuilleModule,

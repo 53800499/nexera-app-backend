@@ -7132,3 +7132,117 @@ model CabinetClientInvitation {
   @@index([cabinetTenantId, statut])
   @@map("cabinet_client_invitations")
 }
+
+// =========================================================================
+// SUITE CABINET EXPERT COMPTABLE OHADA — V2.3
+// (Groupes/Consolidation, Dossier Permanent, Annotations Révision, AGO, e-MECeF Cabinet)
+// =========================================================================
+
+model CabinetGroupeSocietes {
+  id              String                @id @default(uuid())
+  cabinetTenantId String                @map("cabinet_tenant_id")
+  nom             String                @map("nom")
+  code            String                @map("code")
+  holdingTenantId String?               @map("holding_tenant_id")
+  description     String?               @map("description")
+  createdAt       DateTime              @default(now()) @map("created_at")
+  updatedAt       DateTime              @updatedAt @map("updated_at")
+
+  membres         CabinetGroupeMembre[]
+
+  @@unique([cabinetTenantId, code])
+  @@index([cabinetTenantId])
+  @@map("cabinet_groupes_societes")
+}
+
+model CabinetGroupeMembre {
+  id                 String                @id @default(uuid())
+  groupeId           String                @map("groupe_id")
+  companyTenantId    String                @map("company_tenant_id")
+  roleGroupe         String                @default("FILIALE") @map("role_groupe")
+  tauxDetention      Float                 @default(100) @map("taux_detention")
+  methodeConsolidation String              @default("INTEGRATION_GLOBALE") @map("methode_consolidation")
+  createdAt          DateTime              @default(now()) @map("created_at")
+
+  groupe             CabinetGroupeSocietes @relation(fields: [groupeId], references: [id], onDelete: Cascade)
+
+  @@unique([groupeId, companyTenantId])
+  @@index([companyTenantId])
+  @@map("cabinet_groupes_membres")
+}
+
+model CabinetDossierPermanentDoc {
+  id              String   @id @default(uuid())
+  cabinetTenantId String   @map("cabinet_tenant_id")
+  companyTenantId String   @map("company_tenant_id")
+  rubrique        String   @map("rubrique")
+  titre           String   @map("titre")
+  reference       String?  @map("reference")
+  dateDocument    DateTime? @map("date_document")
+  dateExpiration  DateTime? @map("date_expiration")
+  fichierUrl      String?  @map("fichier_url")
+  notes           String?  @map("notes")
+  createdBy       String?  @map("created_by")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@index([cabinetTenantId, companyTenantId, rubrique])
+  @@map("cabinet_dossier_permanent_docs")
+}
+
+model CabinetRevisionCycleNote {
+  id              String   @id @default(uuid())
+  cabinetTenantId String   @map("cabinet_tenant_id")
+  companyTenantId String   @map("company_tenant_id")
+  exerciceCode    String   @map("exercice_code")
+  cycleCode       String   @map("cycle_code")
+  statutRevision  String   @default("A_REVISER") @map("statut_revision")
+  commentaire     String?  @map("commentaire")
+  conclusion      String?  @map("conclusion")
+  revisePar       String?  @map("revise_par")
+  validePar       String?  @map("valide_par")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@unique([cabinetTenantId, companyTenantId, exerciceCode, cycleCode])
+  @@index([cabinetTenantId, companyTenantId])
+  @@map("cabinet_revision_cycle_notes")
+}
+
+model CabinetAssembleeJuridique {
+  id                 String   @id @default(uuid())
+  cabinetTenantId    String   @map("cabinet_tenant_id")
+  companyTenantId    String   @map("company_tenant_id")
+  exerciceAnnee      Int      @map("exercice_annee")
+  typeAssemblee      String   @default("AGO_APPROBATION") @map("type_assemblee")
+  dateCloture        DateTime @map("date_cloture")
+  dateLimiteAgo      DateTime @map("date_limite_ago")
+  dateTenue          DateTime? @map("date_tenue")
+  resultatNet        Float    @default(0) @map("resultat_net")
+  reserveLegale      Float    @default(0) @map("reserve_legale")
+  dividendes         Float    @default(0) @map("dividendes")
+  reportANouveau     Float    @default(0) @map("report_a_nouveau")
+  statut             String   @default("A_PREPARER") @map("statut")
+  presidentSeance    String?  @map("president_seance")
+  associesPresents   String?  @map("associes_presents")
+  resolutionsNotes   String?  @map("resolutions_notes")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  @@index([cabinetTenantId, companyTenantId, exerciceAnnee])
+  @@map("cabinet_assemblees_juridiques")
+}
+
+model CabinetEmecefConfig {
+  id                 String   @id @default(uuid())
+  cabinetTenantId    String   @unique @map("cabinet_tenant_id")
+  nim                String?  @map("nim")
+  ifuCabinet         String?  @map("ifu_cabinet")
+  apiToken           String?  @map("api_token")
+  mode               String   @default("SANDBOX") @map("mode")
+  tauxHoraireDefaut  Float    @default(25000) @map("taux_horaire_defaut")
+  coutHoraireDefaut  Float    @default(10000) @map("cout_horaire_defaut")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  @@map("cabinet_emecef_configs")
+}
