@@ -33,6 +33,7 @@ import { ComptabiliteModule } from './modules/comptabilite/comptabilite.module';
 import { SearchModule } from './modules/search/search.module';
 import { PlatformModule } from './modules/platform/platform.module';
 import { AchatsModule } from './modules/achats/achats.module';
+import { ImmobilisationsModule } from './modules/immobilisations/immobilisations.module';
 import { HealthModule } from './health/health.module';
 import { MetricsModule } from './shared/metrics/metrics.module';
 import { MetricsMiddleware } from './shared/metrics/metrics.middleware';
@@ -81,6 +82,7 @@ import { PermissionsGuard } from './common/guards/permissions.guard';
     SearchModule,
     PlatformModule,
     AchatsModule,
+    ImmobilisationsModule,
   ],
   controllers: [AppController],
   providers: [
