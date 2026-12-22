@@ -293,6 +293,19 @@ export class CabinetController {
     );
   }
 
+  @Get('companies/:companyTenantId/feuilles-maitresses')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Feuilles maîtresses de révision par cycles OHADA (comparatif N vs N-1)' })
+  getCompanyFeuillesMaitresses(
+    @Request() req: { user: { tenantId: string } },
+    @Param('companyTenantId') companyTenantId: string,
+  ) {
+    return this.cabinetService.getCompanyFeuillesMaitresses(
+      req.user.tenantId,
+      companyTenantId,
+    );
+  }
+
   @Post('companies/:companyTenantId/enter-workspace')
   @Permissions('cabinet.read')
   @ApiOperation({

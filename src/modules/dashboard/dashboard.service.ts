@@ -299,4 +299,202 @@ export class DashboardService {
     result.setDate(result.getDate() + days);
     return result;
   }
+
+  /**
+   * Trésorerie & Prévisionnel (V2) :
+   * - Solde comptable Classe 5 (Banques 52x / Caisses 57x)
+   * - Encaissements & Décaissements réalisés sur 30 jours
+   * - Projection Entrées (factures clients) vs Sorties (factures d'achat 401) par horizon (Échu, 0-30j, 31-60j, 61-90j)
+   */
+  async getTresorerieForecast(tenantId: string) {
+    const now = new Date();
+    const thirtyDaysAgo = this.addDays(now, -30);
+    const in30 = this.addDays(now, 30);
+    const in60 = this.addDays(now, 60);
+    const in90 = this.addDays(now, 90);
+
+    const [
+      lignesClasse5,
+      recentPayments,
+      recentPurchasePayments,
+      unpaidClientInvoices,
+      unpaidPurchaseInvoices,
+    ] = await Promise.all([
+      (this.prisma as any).comptaEcritureLigne
+        ?.findMany({
+          where: {
+            ecriture: { tenantId, statut: 'VALIDEE' },
+            compte: { numeroCompte: { startsWith: '5' } },
+          },
+          include: { compte: { select: { numeroCompte: true, libelle: true } } },
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).payment
+        ?.findMany({
+          where: { tenantId, paidAt: { gte: thirtyDaysAgo } },
+          select: { amount: true },
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).purchasePayment
+        ?.findMany({
+          where: { tenantId, paymentDate: { gte: thirtyDaysAgo } },
+          select: { amount: true },
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).invoice
+        ?.findMany({
+          where: {
+            tenantId,
+            status: { in: ['SENT', 'PARTIALLY_PAID', 'OVERDUE'] },
+          },
+          include: { client: { select: { name: true } } },
+          orderBy: { dueDate: 'asc' },
+          take: 200,
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).purchaseInvoice
+        ?.findMany({
+          where: {
+            tenantId,
+            status: { in: ['VALIDATED', 'PARTIALLY_PAID'] },
+          },
+          include: { supplier: { select: { name: true } } },
+          orderBy: { dueDate: 'asc' },
+          take: 200,
+        })
+        .catch(() => []) ?? [],
+    ]);
+
+    let soldeBanques = 0;
+    let soldeCaisses = 0;
+    const comptesTresorerieMap = new Map<
+      string,
+      { numeroCompte: string; libelle: string; solde: number }
+    >();
+    for (const l of lignesClasse5 || []) {
+      const num = String(l.compte?.numeroCompte || '');
+      const delta = Number(l.montantDebit || 0) - Number(l.montantCredit || 0);
+      if (num.startsWith('52') || num.startsWith('53')) soldeBanques += delta;
+      else if (num.startsWith('57')) soldeCaisses += delta;
+      const cur = comptesTresorerieMap.get(num) || {
+        numeroCompte: num,
+        libelle: l.compte?.libelle || num,
+        solde: 0,
+      };
+      cur.solde += delta;
+      comptesTresorerieMap.set(num, cur);
+    }
+
+    const soldeActuel = Math.round(soldeBanques + soldeCaisses);
+    const encaissements30j = Math.round(
+      (recentPayments || []).reduce((s: number, p: any) => s + Number(p.amount || 0), 0),
+    );
+    const decaissements30j = Math.round(
+      (recentPurchasePayments || []).reduce((s: number, p: any) => s + Number(p.amount || 0), 0),
+    );
+
+    type BucketKey = 'ECHU' | 'J0_30' | 'J31_60' | 'J61_90';
+    const buckets: Record<
+      BucketKey,
+      { key: BucketKey; label: string; entrees: number; sorties: number }
+    > = {
+      ECHU: { key: 'ECHU', label: 'Échu (En retard)', entrees: 0, sorties: 0 },
+      J0_30: { key: 'J0_30', label: '0 à 30 jours', entrees: 0, sorties: 0 },
+      J31_60: { key: 'J31_60', label: '31 à 60 jours', entrees: 0, sorties: 0 },
+      J61_90: { key: 'J61_90', label: '61 à 90 jours', entrees: 0, sorties: 0 },
+    };
+
+    const getBucket = (dateVal: Date): BucketKey | null => {
+      const t = dateVal.getTime();
+      if (t < now.getTime()) return 'ECHU';
+      if (t <= in30.getTime()) return 'J0_30';
+      if (t <= in60.getTime()) return 'J31_60';
+      if (t <= in90.getTime()) return 'J61_90';
+      return null;
+    };
+
+    const echeancesEntrees: Array<{
+      id: string;
+      reference: string;
+      tiers: string;
+      dueDate: string;
+      montant: number;
+    }> = [];
+    for (const inv of unpaidClientInvoices || []) {
+      const restant = Math.max(
+        0,
+        Number(inv.totalTtc || 0) - Number(inv.amountPaid || 0),
+      );
+      if (restant <= 0 || !inv.dueDate) continue;
+      const d = new Date(inv.dueDate);
+      const b = getBucket(d);
+      if (b) buckets[b].entrees += restant;
+      echeancesEntrees.push({
+        id: inv.id,
+        reference: inv.number || inv.id.slice(0, 8),
+        tiers: inv.client?.name || 'Client',
+        dueDate: d.toISOString(),
+        montant: Math.round(restant),
+      });
+    }
+
+    const echeancesSorties: Array<{
+      id: string;
+      reference: string;
+      tiers: string;
+      dueDate: string;
+      montant: number;
+    }> = [];
+    for (const pinv of unpaidPurchaseInvoices || []) {
+      const restant = Math.max(
+        0,
+        Number(pinv.netAPayer || 0) - Number(pinv.amountPaid || 0),
+      );
+      if (restant <= 0 || !pinv.dueDate) continue;
+      const d = new Date(pinv.dueDate);
+      const b = getBucket(d);
+      if (b) buckets[b].sorties += restant;
+      echeancesSorties.push({
+        id: pinv.id,
+        reference: pinv.internalNumber || pinv.supplierInvoiceRef,
+        tiers: pinv.supplier?.name || 'Fournisseur',
+        dueDate: d.toISOString(),
+        montant: Math.round(restant),
+      });
+    }
+
+    let runningBalance = soldeActuel;
+    const horizons = (['ECHU', 'J0_30', 'J31_60', 'J61_90'] as BucketKey[]).map((k) => {
+      const b = buckets[k];
+      const entrees = Math.round(b.entrees);
+      const sorties = Math.round(b.sorties);
+      const fluxNet = entrees - sorties;
+      runningBalance += fluxNet;
+      return {
+        key: b.key,
+        label: b.label,
+        entrees,
+        sorties,
+        fluxNet,
+        soldeCumule: Math.round(runningBalance),
+      };
+    });
+
+    return {
+      generatedAt: now.toISOString(),
+      soldeBanques: Math.round(soldeBanques),
+      soldeCaisses: Math.round(soldeCaisses),
+      soldeActuel,
+      encaissements30j,
+      decaissements30j,
+      fluxNet30j: encaissements30j - decaissements30j,
+      soldePrevisionnel90j: Math.round(runningBalance),
+      comptesTresorerie: Array.from(comptesTresorerieMap.values())
+        .map((c) => ({ ...c, solde: Math.round(c.solde) }))
+        .sort((a, b) => a.numeroCompte.localeCompare(b.numeroCompte)),
+      horizons,
+      echeancesEntrees: echeancesEntrees.slice(0, 20),
+      echeancesSorties: echeancesSorties.slice(0, 20),
+    };
+  }
 }
