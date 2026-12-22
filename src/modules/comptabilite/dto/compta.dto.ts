@@ -484,12 +484,23 @@ export class GenerateEtatFinancierDto {
 }
 
 export class UpdateJournalDto {
+  @ApiPropertyOptional({ example: 'BQ2', description: 'Code journal (max 5 car.)' })
+  @IsOptional()
+  @IsString()
+  @Length(1, 5)
+  codeJournal?: string;
+
   @ApiPropertyOptional({ example: 'Journal Banque BOA' })
   @IsOptional()
   @IsString()
   libelle?: string;
 
-  @ApiPropertyOptional({ description: 'Compte de trésorerie de classe 5 rattaché' })
+  @ApiPropertyOptional({ example: 'BANQUE', description: 'Type du journal comptable' })
+  @IsOptional()
+  @IsString()
+  typeJournal?: string;
+
+  @ApiPropertyOptional({ description: 'Compte de trésorerie de classe 5 rattaché (vide pour détacher)' })
   @IsOptional()
   @IsString()
   compteTresorerieId?: string;
