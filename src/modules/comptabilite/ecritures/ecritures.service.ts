@@ -162,6 +162,65 @@ export class EcrituresService {
     });
   }
 
+  private async enrichAuteursMeta(tenantId: string, list: any[]) {
+    if (!list || list.length === 0) return list;
+
+    const rawIds = new Set<string>();
+    for (const e of list) {
+      if (e.saisiPar) rawIds.add(String(e.saisiPar));
+      if (e.creePar) rawIds.add(String(e.creePar));
+    }
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const candidateIds = Array.from(rawIds).filter((v) => uuidRegex.test(v));
+
+    const userMap = new Map<string, string>();
+    if (candidateIds.length > 0) {
+      const [users, collabs] = await Promise.all([
+        (this.prisma as any).user
+          ?.findMany({
+            where: { id: { in: candidateIds } },
+            select: { id: true, firstName: true, lastName: true, email: true },
+          })
+          .catch(() => []) ?? [],
+        (this.prisma as any).cabinetCollaborateur
+          ?.findMany({
+            where: { userId: { in: candidateIds } },
+            select: { userId: true, nomPrenoms: true, email: true },
+          })
+          .catch(() => []) ?? [],
+      ]);
+
+      for (const u of users || []) {
+        const fullName = `${u.firstName || ''} ${u.lastName || ''}`.trim();
+        userMap.set(u.id, fullName || u.email || 'Utilisateur');
+      }
+      for (const c of collabs || []) {
+        if (c.userId && !userMap.has(c.userId)) {
+          userMap.set(c.userId, `${c.nomPrenoms || c.email || 'Collaborateur'} (Cabinet)`);
+        }
+      }
+    }
+
+    const resolveName = (val?: string | null, origine?: string | null) => {
+      if (!val) return origine && origine !== 'MANUELLE' ? 'Système (Automatique)' : 'Utilisateur interne';
+      const str = String(val).trim();
+      const upper = str.toUpperCase();
+      if (upper === 'SYSTEM' || upper === 'AUTO' || upper.startsWith('AUTO_') || str === tenantId) {
+        return 'Système (Automatique)';
+      }
+      if (userMap.has(str)) return userMap.get(str)!;
+      if (uuidRegex.test(str)) {
+        return origine && origine !== 'MANUELLE' ? 'Système (Automatique)' : 'Utilisateur interne';
+      }
+      return str;
+    };
+
+    return list.map((e) => ({
+      ...e,
+      saisiParNom: resolveName(e.saisiPar || e.creePar, e.origine),
+    }));
+  }
+
   async listEcritures(
     tenantId: string,
     filters: {
@@ -218,7 +277,10 @@ export class EcrituresService {
       orderBy: [{ dateEcriture: 'desc' }, { creeLe: 'desc' }],
     });
 
-    const enriched = await this.enrichContrepassationMeta(tenantId, list);
+    const enriched = await this.enrichAuteursMeta(
+      tenantId,
+      await this.enrichContrepassationMeta(tenantId, list),
+    );
     if (filters.statut === 'CONTRE_PASSEE') {
       return enriched.filter((e) => e.estContrePassee || e.contrepassationEnCours);
     }
