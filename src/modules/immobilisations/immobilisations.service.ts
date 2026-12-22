@@ -9,6 +9,7 @@ import {
   CreateFixedAssetDto,
   DisposeFixedAssetDto,
   PostAnnualDepreciationsDto,
+  UpdateFixedAssetDto,
 } from './dto/immobilisations.dto';
 
 const DEFAULT_ACCOUNTS: Record<
@@ -400,6 +401,32 @@ export class ImmobilisationsService {
       totalDotation: Math.round(totalDotation),
       accountingEntryId,
       message: `${plannedLines.length} dotation(s) comptabilisée(s) pour ${year} (${Math.round(totalDotation).toLocaleString('fr-FR')} FCFA).${accountingEntryId ? ' Écriture OD (681/28x) transmise en file de validation Comptabilité.' : ''}`,
+    };
+  }
+
+  async updateAsset(tenantId: string, id: string, dto: UpdateFixedAssetDto) {
+    const asset = await (this.prisma as any).fixedAsset.findFirst({
+      where: { id, tenantId },
+    });
+    if (!asset) {
+      throw new NotFoundException('Immobilisation introuvable.');
+    }
+
+    const updated = await (this.prisma as any).fixedAsset.update({
+      where: { id: asset.id },
+      data: {
+        ...(dto.name?.trim() ? { name: dto.name.trim() } : {}),
+        ...(dto.location !== undefined ? { location: dto.location?.trim() || null } : {}),
+        ...(dto.serialNumber !== undefined ? { serialNumber: dto.serialNumber?.trim() || null } : {}),
+        ...(dto.supplierName !== undefined ? { supplierName: dto.supplierName?.trim() || null } : {}),
+        ...(dto.notes !== undefined ? { notes: dto.notes?.trim() || null } : {}),
+      },
+    });
+
+    return {
+      success: true,
+      asset: updated,
+      message: `Fiche immobilisation « ${updated.name} » mise à jour.`,
     };
   }
 

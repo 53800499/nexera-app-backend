@@ -1327,4 +1327,65 @@ export class CabinetService {
 
     return link;
   }
+
+  // =========================================================================
+  // ONBOARDING CLIENT INITIÉ PAR LE CABINET (V2.2)
+  // =========================================================================
+
+  async listClientInvitations(cabinetTenantId: string) {
+    return (this.prisma as any).cabinetClientInvitation.findMany({
+      where: { cabinetTenantId },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+  }
+
+  async createClientInvitation(
+    cabinetTenantId: string,
+    body: {
+      companyName: string;
+      contactName: string;
+      contactEmail: string;
+      ifu?: string;
+      permissions?: string[];
+    },
+  ) {
+    const companyName = String(body.companyName || '').trim();
+    const contactName = String(body.contactName || '').trim();
+    const contactEmail = String(body.contactEmail || '').trim().toLowerCase();
+    if (!companyName || !contactName || !contactEmail) {
+      throw new BadRequestException(
+        'Le nom de l’entreprise, le nom du dirigeant et son e-mail sont requis.',
+      );
+    }
+
+    const crypto = await import('crypto');
+    const token = crypto.randomBytes(18).toString('hex');
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 14);
+
+    const invite = await (this.prisma as any).cabinetClientInvitation.create({
+      data: {
+        cabinetTenantId,
+        companyName,
+        contactName,
+        contactEmail,
+        ifu: body.ifu?.trim() || null,
+        token,
+        permissions: Array.isArray(body.permissions) ? body.permissions : [],
+        statut: 'EN_ATTENTE',
+        expiresAt,
+      },
+    });
+
+    const inviteCodeObj = await this.getInviteCode(cabinetTenantId).catch(() => null);
+    const onboardingPath = `/register?cabinetInvite=${token}${inviteCodeObj?.inviteCode ? `&code=${encodeURIComponent(inviteCodeObj.inviteCode)}` : ''}`;
+
+    return {
+      success: true,
+      invitation: invite,
+      onboardingPath,
+      message: `Invitation d'onboarding générée pour ${companyName} (${contactEmail}). Transmettez le lien d'activation au dirigeant.`,
+    };
+  }
 }

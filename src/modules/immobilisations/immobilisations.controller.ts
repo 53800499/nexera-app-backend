@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Param,
+  Patch,
   Post,
   Query,
   Request,
@@ -16,6 +17,7 @@ import {
   CreateFixedAssetDto,
   DisposeFixedAssetDto,
   PostAnnualDepreciationsDto,
+  UpdateFixedAssetDto,
 } from './dto/immobilisations.dto';
 
 @ApiTags('immobilisations')
@@ -67,6 +69,16 @@ export class ImmobilisationsController {
       req.user.id || req.user.sub || null,
       dto,
     );
+  }
+
+  @Patch(':id')
+  @ApiOperation({ summary: 'Modifier les métadonnées d’une fiche immobilisation (nom, localisation, n° série, fournisseur)' })
+  update(
+    @Request() req: { user: { tenantId: string } },
+    @Param('id') id: string,
+    @Body() dto: UpdateFixedAssetDto,
+  ) {
+    return this.service.updateAsset(req.user.tenantId, id, dto);
   }
 
   @Post(':id/ceder')

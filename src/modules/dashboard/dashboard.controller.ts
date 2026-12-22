@@ -1,4 +1,4 @@
-import { Controller, Get, Query, Request, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Request, UseGuards } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiForbiddenResponse,
@@ -59,5 +59,68 @@ export class DashboardController {
   })
   getTresorerie(@Request() req: { user: { tenantId: string } }) {
     return this.dashboardService.getTresorerieForecast(req.user.tenantId);
+  }
+
+  @Get('tresorerie/caisses')
+  @Permissions('dashboard.read')
+  @ApiOperation({ summary: 'Lister les sessions de Journal de Caisse & Mobile Money' })
+  listCashSessions(@Request() req: { user: { tenantId: string } }) {
+    return this.dashboardService.listCashSessions(req.user.tenantId);
+  }
+
+  @Post('tresorerie/caisses/ouvrir')
+  @Permissions('dashboard.read')
+  @ApiOperation({ summary: 'Ouvrir une session quotidienne de Caisse ou Portefeuille Mobile Money' })
+  openCashSession(
+    @Request() req: { user: { tenantId: string; id?: string; sub?: string } },
+    @Body()
+    body: {
+      codeCaisse: string;
+      libelle: string;
+      typeCompte?: 'CAISSE' | 'MOBILE_MONEY';
+      operateur?: string;
+      soldeOuverture?: number;
+      notes?: string;
+    },
+  ) {
+    return this.dashboardService.openCashSession(
+      req.user.tenantId,
+      req.user.id || req.user.sub || null,
+      body,
+    );
+  }
+
+  @Post('tresorerie/caisses/:id/mouvements')
+  @Permissions('dashboard.read')
+  @ApiOperation({ summary: 'Enregistrer une entrée ou sortie sur le journal de caisse / Mobile Money' })
+  addCashMovement(
+    @Request() req: { user: { tenantId: string; id?: string; sub?: string } },
+    @Param('id') id: string,
+    @Body()
+    body: {
+      sens: 'ENTREE' | 'SORTIE';
+      montant: number;
+      libelle: string;
+      reference?: string;
+      mode?: string;
+    },
+  ) {
+    return this.dashboardService.addCashMovement(
+      req.user.tenantId,
+      id,
+      req.user.id || req.user.sub || null,
+      body,
+    );
+  }
+
+  @Post('tresorerie/caisses/:id/cloturer')
+  @Permissions('dashboard.read')
+  @ApiOperation({ summary: 'Clôturer la session de caisse avec comptage réel et calcul d’écart' })
+  closeCashSession(
+    @Request() req: { user: { tenantId: string } },
+    @Param('id') id: string,
+    @Body() body: { soldeReelCompte: number; notes?: string },
+  ) {
+    return this.dashboardService.closeCashSession(req.user.tenantId, id, body);
   }
 }

@@ -139,6 +139,19 @@ export class AchatsController {
     return this.achatsService.cancelPurchaseInvoice(req.user.tenantId, id);
   }
 
+  @Post('factures/:id/entree-stock')
+  @ApiOperation({ summary: 'Générer en 1 clic le bon d’entrée de stock (IN_SUPPLIER) depuis une facture d’achat validée' })
+  generateStockReceipt(
+    @Request() req: { user: { tenantId: string; id?: string; sub?: string } },
+    @Param('id') id: string,
+  ) {
+    return this.achatsService.generateStockReceipt(
+      req.user.tenantId,
+      id,
+      req.user.id || req.user.sub || null,
+    );
+  }
+
   @Post('factures/:id/reglements')
   @ApiOperation({ summary: 'Enregistrer un règlement fournisseur (contrôle plafond espèces 100k)' })
   recordPayment(

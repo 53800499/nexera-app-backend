@@ -115,6 +115,33 @@ export class CreateFixedAssetDto {
   notes?: string;
 }
 
+export class UpdateFixedAssetDto {
+  @ApiPropertyOptional({ example: 'Serveur Dell PowerEdge T550' })
+  @IsString()
+  @IsOptional()
+  name?: string;
+
+  @ApiPropertyOptional({ example: 'Siège Cotonou — Salle Serveur' })
+  @IsString()
+  @IsOptional()
+  location?: string;
+
+  @ApiPropertyOptional({ example: 'SN-2026-9981' })
+  @IsString()
+  @IsOptional()
+  serialNumber?: string;
+
+  @ApiPropertyOptional({ example: 'TechBénin SARL' })
+  @IsString()
+  @IsOptional()
+  supplierName?: string;
+
+  @ApiPropertyOptional()
+  @IsString()
+  @IsOptional()
+  notes?: string;
+}
+
 export class DisposeFixedAssetDto {
   @ApiProperty({ example: '2026-11-30' })
   @IsDateString()

@@ -75,6 +75,15 @@ export class CommunicationController {
     );
   }
 
+  @Post('demandes-pieces/relancer-echeances')
+  @Permissions('cabinet.read')
+  @ApiOperation({ summary: 'Relancer automatiquement toutes les demandes de pièces à échéance proche (< 48h) ou dépassée' })
+  relancerEcheancesProches(@Request() req: { user: { tenantId: string } }) {
+    return this.communicationService.relancerDemandesEcheanceProche(
+      req.user.tenantId,
+    );
+  }
+
   @Post('demandes-pieces/:id/relance')
   @Permissions('cabinet.read')
   @ApiParam({ name: 'id', format: 'uuid' })

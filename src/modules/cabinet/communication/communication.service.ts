@@ -1,8 +1,10 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import {
   CreateCabinetDemandePieceDto,
@@ -14,6 +16,7 @@ import { CabinetAuteurMessage, CabinetDeposeParType, CabinetStatutDemandePiece, 
 
 @Injectable()
 export class CommunicationService {
+  private readonly logger = new Logger(CommunicationService.name);
   constructor(private readonly prisma: PrismaService) {}
 
   private async getOrCreateCabinetEntite(cabinetTenantId: string) {
@@ -141,6 +144,80 @@ export class CommunicationService {
       where: { id },
       data: { statut: CabinetStatutDemandePiece.RELANCEE },
     });
+  }
+
+  /**
+   * Relance automatique des demandes de pièces dont la date limite approche (< 48h) ou est dépassée.
+   * Exécutée automatiquement du lundi au vendredi à 08h00, ou déclenchable à la demande par le cabinet.
+   */
+  @Cron('0 8 * * 1-5')
+  async cronRelancesDemandesPieces() {
+    try {
+      const res = await this.relancerDemandesEcheanceProche();
+      if (res.relancees > 0) {
+        this.logger.log(`[CRON Demandes Pièces] ${res.relancees} demande(s) relancée(s) automatiquement.`);
+      }
+    } catch (err: any) {
+      this.logger.error(`[CRON Demandes Pièces] Erreur : ${err?.message}`);
+    }
+  }
+
+  async relancerDemandesEcheanceProche(cabinetTenantId?: string) {
+    const horizon = new Date();
+    horizon.setHours(horizon.getHours() + 48);
+
+    const whereClause: any = {
+      isDeleted: false,
+      statut: CabinetStatutDemandePiece.EN_ATTENTE,
+      dateLimiteReponse: { lte: horizon },
+    };
+
+    if (cabinetTenantId) {
+      const entite = await this.getOrCreateCabinetEntite(cabinetTenantId);
+      whereClause.mandat = { cabinetEntiteId: entite.id };
+    }
+
+    const demandes = await this.prisma.cabinetDemandePiece.findMany({
+      where: whereClause,
+      include: { mandat: true },
+      take: 100,
+    });
+
+    if (demandes.length === 0) {
+      return {
+        success: true,
+        relancees: 0,
+        message: 'Aucune demande de pièce en attente à échéance proche (< 48h) ou dépassée.',
+      };
+    }
+
+    const ids = demandes.map((d) => d.id);
+    await this.prisma.cabinetDemandePiece.updateMany({
+      where: { id: { in: ids } },
+      data: { statut: CabinetStatutDemandePiece.RELANCEE },
+    });
+
+    for (const d of demandes) {
+      const dateStr = d.dateLimiteReponse
+        ? new Date(d.dateLimiteReponse).toLocaleDateString('fr-FR')
+        : 'immédiate';
+      await this.prisma.cabinetMessage
+        .create({
+          data: {
+            cabinetClientMandatId: d.cabinetClientMandatId,
+            auteurId: d.mandat.cabinetEntiteId,
+            auteurType: CabinetAuteurMessage.COLLABORATEUR_CABINET,
+            contenu: `Relance automatique — Merci de nous transmettre la pièce attendue : « ${d.libelle} » (échéance : ${dateStr}).`,
+          },
+        })
+        .catch(() => {});
+    }
+
+    return {
+      success: true,
+      relancees: demandes.length,
+      message: `${demandes.length} demande(s) de pièce relancée(s) et notifiée(s) dans le fil client.`,
+    };
   }
 
   // MESSAGERIE PAR MANDAT

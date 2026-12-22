@@ -584,6 +584,137 @@ export class AchatsService {
     };
   }
 
+  async generateStockReceipt(
+    tenantId: string,
+    invoiceId: string,
+    userId: string | null,
+  ) {
+    const invoice = await this.getPurchaseInvoice(tenantId, invoiceId);
+    if (!['VALIDATED', 'PARTIALLY_PAID', 'PAID'].includes(invoice.status)) {
+      throw new BadRequestException(
+        'Validez d’abord cette facture d’achat avant de générer l’entrée de stock.',
+      );
+    }
+
+    const existingMovement = await (this.prisma as any).stockMovement.findFirst({
+      where: {
+        tenantId,
+        reference: invoice.internalNumber,
+        movementType: 'IN_SUPPLIER',
+        status: { not: 'cancelled' },
+      },
+    });
+    if (existingMovement) {
+      throw new BadRequestException(
+        `Une entrée de stock (${existingMovement.number}) existe déjà pour cette facture d'achat.`,
+      );
+    }
+
+    const warehouse = await (this.prisma as any).warehouse.findFirst({
+      where: { tenantId, isActive: true },
+      orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+    });
+    if (!warehouse) {
+      throw new BadRequestException(
+        'Aucun entrepôt actif trouvé. Créez d’abord un entrepôt dans Stocks → Entrepôts.',
+      );
+    }
+
+    const lines = invoice.lines || [];
+    if (lines.length === 0) {
+      throw new BadRequestException('Cette facture ne contient aucune ligne à réceptionner.');
+    }
+
+    const stockLinesToCreate: Array<{
+      tenantId: string;
+      stockItemId: string;
+      qtyPlanned: number;
+      qtyActual: number;
+      unitCost: number;
+      totalCost: number;
+    }> = [];
+
+    for (const line of lines) {
+      const desc = String(line.description || 'Article acheté').trim();
+      let stockItem = await (this.prisma as any).stockItem.findFirst({
+        where: {
+          tenantId,
+          commercialItem: {
+            name: { equals: desc, mode: 'insensitive' },
+          },
+        },
+      });
+
+      if (!stockItem) {
+        let catalogItem = await (this.prisma as any).catalogItem.findFirst({
+          where: {
+            tenantId,
+            name: { equals: desc, mode: 'insensitive' },
+          },
+        });
+        if (!catalogItem) {
+          catalogItem = await (this.prisma as any).catalogItem.create({
+            data: {
+              tenantId,
+              name: desc.slice(0, 120),
+              sku: `ACH-${Date.now().toString(36).toUpperCase().slice(-5)}-${Math.floor(Math.random() * 90 + 10)}`,
+              type: 'product',
+              unitPriceHt: Number(line.unitPriceHt || 0),
+              unit: 'unité',
+              isActive: true,
+            },
+          });
+        }
+        stockItem = await (this.prisma as any).stockItem.upsert({
+          where: { commercialItemId: catalogItem.id },
+          update: {},
+          create: {
+            tenantId,
+            commercialItemId: catalogItem.id,
+            storageUnit: catalogItem.unit || 'unité',
+            defaultWarehouseId: warehouse.id,
+            currentCmup: Number(line.unitPriceHt || 0),
+          },
+        });
+      }
+
+      const qty = Math.max(0.01, Number(line.quantity || 1));
+      const unitCost = Math.max(0, Number(line.unitPriceHt || 0));
+      stockLinesToCreate.push({
+        tenantId,
+        stockItemId: stockItem.id,
+        qtyPlanned: qty,
+        qtyActual: qty,
+        unitCost,
+        totalCost: Math.round(qty * unitCost * 100) / 100,
+      });
+    }
+
+    const movementNumber = `REC-${new Date().getFullYear()}-${Date.now().toString().slice(-6)}`;
+    const movement = await (this.prisma as any).stockMovement.create({
+      data: {
+        tenantId,
+        number: movementNumber,
+        movementType: 'IN_SUPPLIER',
+        status: 'draft',
+        warehouseId: warehouse.id,
+        movementDate: new Date(),
+        reference: invoice.internalNumber,
+        supplierId: invoice.supplierId,
+        notes: `Entrée de stock générée depuis la facture d'achat ${invoice.internalNumber} (${invoice.supplier?.name || 'Fournisseur'})`,
+        createdBy: userId || tenantId,
+        lines: { create: stockLinesToCreate },
+      },
+      include: { lines: true, warehouse: true },
+    });
+
+    return {
+      success: true,
+      movement,
+      message: `Bon d'entrée de stock ${movement.number} généré en brouillon dans « ${warehouse.name} » (${stockLinesToCreate.length} ligne(s)). Validez-le dans Stocks → Mouvements.`,
+    };
+  }
+
   // =========================================================================
   // 3. RÈGLEMENTS FOURNISSEURS (CONTRÔLE PLAFOND ESPÈCES 100 000 FCFA)
   // =========================================================================

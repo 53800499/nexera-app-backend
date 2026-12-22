@@ -497,4 +497,133 @@ export class DashboardService {
       echeancesSorties: echeancesSorties.slice(0, 20),
     };
   }
+
+  // =========================================================================
+  // JOURNAL DE CAISSE QUOTIDIEN & PORTEFEUILLES MOBILE MONEY (V2.2)
+  // =========================================================================
+
+  async listCashSessions(tenantId: string) {
+    return (this.prisma as any).cashRegisterSession.findMany({
+      where: { tenantId },
+      include: {
+        movements: { orderBy: { createdAt: 'desc' }, take: 30 },
+      },
+      orderBy: [{ statut: 'desc' }, { dateSession: 'desc' }],
+      take: 30,
+    });
+  }
+
+  async openCashSession(
+    tenantId: string,
+    userId: string | null,
+    body: {
+      codeCaisse: string;
+      libelle: string;
+      typeCompte?: 'CAISSE' | 'MOBILE_MONEY';
+      operateur?: string;
+      soldeOuverture?: number;
+      notes?: string;
+    },
+  ) {
+    const code = String(body.codeCaisse || 'CAISSE-01').trim().toUpperCase();
+    const libelle = String(body.libelle || 'Caisse Principale').trim();
+    const soldeOuverture = Math.max(0, Number(body.soldeOuverture || 0));
+
+    return (this.prisma as any).cashRegisterSession.create({
+      data: {
+        tenantId,
+        codeCaisse: code,
+        libelle,
+        typeCompte: body.typeCompte === 'MOBILE_MONEY' ? 'MOBILE_MONEY' : 'CAISSE',
+        operateur: body.operateur?.trim() || null,
+        soldeOuverture,
+        totalEntrees: 0,
+        totalSorties: 0,
+        soldeTheorique: soldeOuverture,
+        statut: 'OUVERTE',
+        notes: body.notes?.trim() || null,
+        openedBy: userId,
+      },
+      include: { movements: true },
+    });
+  }
+
+  async addCashMovement(
+    tenantId: string,
+    sessionId: string,
+    userId: string | null,
+    body: {
+      sens: 'ENTREE' | 'SORTIE';
+      montant: number;
+      libelle: string;
+      reference?: string;
+      mode?: string;
+    },
+  ) {
+    const session = await (this.prisma as any).cashRegisterSession.findFirst({
+      where: { id: sessionId, tenantId },
+    });
+    if (!session) {
+      throw new Error('Session de caisse introuvable.');
+    }
+    if (session.statut !== 'OUVERTE') {
+      throw new Error('Cette session de caisse est déjà clôturée.');
+    }
+    const montant = Math.max(1, Number(body.montant || 0));
+    const sens = body.sens === 'SORTIE' ? 'SORTIE' : 'ENTREE';
+
+    await (this.prisma as any).cashRegisterMovement.create({
+      data: {
+        sessionId: session.id,
+        tenantId,
+        sens,
+        montant,
+        libelle: String(body.libelle || 'Mouvement de caisse').trim(),
+        reference: body.reference?.trim() || null,
+        mode: body.mode || (session.typeCompte === 'MOBILE_MONEY' ? 'MOBILE_MONEY' : 'ESPECES'),
+        createdBy: userId,
+      },
+    });
+
+    const totalEntrees = Number(session.totalEntrees || 0) + (sens === 'ENTREE' ? montant : 0);
+    const totalSorties = Number(session.totalSorties || 0) + (sens === 'SORTIE' ? montant : 0);
+    const soldeTheorique = Number(session.soldeOuverture || 0) + totalEntrees - totalSorties;
+
+    return (this.prisma as any).cashRegisterSession.update({
+      where: { id: session.id },
+      data: {
+        totalEntrees,
+        totalSorties,
+        soldeTheorique,
+      },
+      include: { movements: { orderBy: { createdAt: 'desc' }, take: 30 } },
+    });
+  }
+
+  async closeCashSession(
+    tenantId: string,
+    sessionId: string,
+    body: { soldeReelCompte: number; notes?: string },
+  ) {
+    const session = await (this.prisma as any).cashRegisterSession.findFirst({
+      where: { id: sessionId, tenantId },
+    });
+    if (!session) {
+      throw new Error('Session de caisse introuvable.');
+    }
+    const soldeReel = Math.max(0, Number(body.soldeReelCompte || 0));
+    const ecart = Math.round(soldeReel - Number(session.soldeTheorique || 0));
+
+    return (this.prisma as any).cashRegisterSession.update({
+      where: { id: session.id },
+      data: {
+        soldeReelCompte: soldeReel,
+        ecart,
+        statut: 'CLOTUREE',
+        closedAt: new Date(),
+        ...(body.notes?.trim() ? { notes: body.notes.trim() } : {}),
+      },
+      include: { movements: { orderBy: { createdAt: 'desc' }, take: 30 } },
+    });
+  }
 }

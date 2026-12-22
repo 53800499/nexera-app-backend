@@ -20,6 +20,8 @@ import { ValidationController } from './validation/validation.controller';
 import { ValidationService } from './validation/validation.service';
 import { MigrationController } from './migration/migration.controller';
 import { MigrationService } from './migration/migration.service';
+import { AnalytiqueController } from './analytique/analytique.controller';
+import { AnalytiqueService } from './analytique/analytique.service';
 
 import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integration-event.handler';
 
@@ -35,6 +37,7 @@ import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integratio
     MoteurReglesController,
     EtatsFinanciersController,
     MigrationController,
+    AnalytiqueController,
   ],
   providers: [
     PlanComptableService,
@@ -49,6 +52,7 @@ import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integratio
     FecService,
     AuditService,
     MigrationService,
+    AnalytiqueService,
   ],
   exports: [
     PlanComptableService,
@@ -63,6 +67,7 @@ import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integratio
     FecService,
     AuditService,
     MigrationService,
+    AnalytiqueService,
   ],
 })
 export class ComptabiliteModule {}

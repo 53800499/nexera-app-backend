@@ -4502,6 +4502,11 @@ model CabinetNoteHonoraires {
   montantTotalTtc        Float                       @map("montant_total_ttc")
   deviseCode             String                      @default("XOF") @map("devise_code")
   statut                 CabinetStatutNoteHonoraires @default(BROUILLON) @map("statut")
+  emecefUid              String?                     @map("emecef_uid")
+  emecefCodeMecef        String?                     @map("emecef_code_mecef")
+  emecefQrCode           String?                     @map("emecef_qr_code")
+  emecefStatut           String?                     @map("emecef_statut")
+  emecefDate             DateTime?                   @map("emecef_date")
   createdAt              DateTime                    @default(now()) @map("created_at")
   updatedAt              DateTime                    @updatedAt @map("updated_at")
   isDeleted              Boolean                     @default(false) @map("is_deleted")
@@ -7034,4 +7039,96 @@ model CabinetKycDossier {
 
   @@index([cabinetEntiteId, statutKyc])
   @@map("cabinet_kyc_dossiers")
+}
+
+// =========================================================================
+// COMPTABILITÉ ANALYTIQUE & BUDGETS (PRÉVU VS RÉALISÉ) — V2.2
+// =========================================================================
+
+model ComptaBudgetAnalytique {
+  id                   String   @id @default(uuid())
+  tenantId             String   @map("tenant_id")
+  sectionAnalytiqueId  String   @map("section_analytique_id")
+  exerciceAnnee        Int      @map("exercice_annee")
+  axe                  String   @default("PROJET") @map("axe")
+  budgetProduits       Float    @default(0) @map("budget_produits")
+  budgetCharges        Float    @default(0) @map("budget_charges")
+  notes                String?  @map("notes")
+  createdAt            DateTime @default(now()) @map("created_at")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  @@unique([tenantId, sectionAnalytiqueId, exerciceAnnee])
+  @@index([tenantId, exerciceAnnee])
+  @@map("compta_budgets_analytiques")
+}
+
+// =========================================================================
+// JOURNAL DE CAISSE QUOTIDIEN & PORTEFEUILLES MOBILE MONEY — V2.2
+// =========================================================================
+
+model CashRegisterSession {
+  id               String                 @id @default(uuid())
+  tenantId         String                 @map("tenant_id")
+  codeCaisse       String                 @map("code_caisse")
+  libelle          String                 @map("libelle")
+  typeCompte       String                 @default("CAISSE") @map("type_compte")
+  operateur        String?                @map("operateur")
+  dateSession      DateTime               @default(now()) @map("date_session")
+  soldeOuverture   Float                  @default(0) @map("solde_ouverture")
+  totalEntrees     Float                  @default(0) @map("total_entrees")
+  totalSorties     Float                  @default(0) @map("total_sorties")
+  soldeTheorique   Float                  @default(0) @map("solde_theorique")
+  soldeReelCompte  Float?                 @map("solde_reel_compte")
+  ecart            Float?                 @map("ecart")
+  statut           String                 @default("OUVERTE") @map("statut")
+  notes            String?                @map("notes")
+  openedBy         String?                @map("opened_by")
+  closedAt         DateTime?              @map("closed_at")
+  createdAt        DateTime               @default(now()) @map("created_at")
+  updatedAt        DateTime               @updatedAt @map("updated_at")
+
+  movements        CashRegisterMovement[]
+
+  @@index([tenantId, dateSession, statut])
+  @@map("cash_register_sessions")
+}
+
+model CashRegisterMovement {
+  id          String              @id @default(uuid())
+  sessionId   String              @map("session_id")
+  tenantId    String              @map("tenant_id")
+  sens        String              @map("sens")
+  montant     Float               @map("montant")
+  libelle     String              @map("libelle")
+  reference   String?             @map("reference")
+  mode        String              @default("ESPECES") @map("mode")
+  createdBy   String?             @map("created_by")
+  createdAt   DateTime            @default(now()) @map("created_at")
+
+  session     CashRegisterSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+  @@map("cash_register_movements")
+}
+
+// =========================================================================
+// ONBOARDING CLIENT INITIÉ PAR LE CABINET — V2.2
+// =========================================================================
+
+model CabinetClientInvitation {
+  id              String   @id @default(uuid())
+  cabinetTenantId String   @map("cabinet_tenant_id")
+  companyName     String   @map("company_name")
+  contactName     String   @map("contact_name")
+  contactEmail    String   @map("contact_email")
+  ifu             String?  @map("ifu")
+  token           String   @unique @map("token")
+  permissions     String[] @default([]) @map("permissions")
+  statut          String   @default("EN_ATTENTE") @map("statut")
+  expiresAt       DateTime @map("expires_at")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@index([cabinetTenantId, statut])
+  @@map("cabinet_client_invitations")
 }
