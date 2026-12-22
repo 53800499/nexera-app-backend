@@ -58,10 +58,23 @@ export class RolesService {
   async findAll(tenantId: string) {
     return this.prisma.role.findMany({
       where: { tenantId },
-      include: {
+      select: {
+        id: true,
+        name: true,
+        code: true,
+        description: true,
+        tenantId: true,
+        createdAt: true,
         permissions: {
-          include: {
-            permission: true,
+          select: {
+            permissionId: true,
+            permission: {
+              select: {
+                id: true,
+                code: true,
+                description: true,
+              },
+            },
           },
         },
       },

@@ -52,6 +52,10 @@ const MANAGE_IMPLIES: Record<string, string[]> = {
     'rh.declarations.manage',
     'rh.accounting.export',
   ],
+  'manage:achats': ['achats.read', 'achats.write'],
+  'manage:immobilisations': ['immobilisations.read', 'immobilisations.write'],
+  'manage:tresorerie': ['tresorerie.read', 'tresorerie.write'],
+  'manage:analytique': ['analytique.read', 'analytique.write'],
   'manage:compta': [
     'compta.read',
     'compta.write',
@@ -70,6 +74,14 @@ const MANAGE_IMPLIES: Record<string, string[]> = {
     'compta.etats.read',
     'compta.fec.export',
     'compta.audit.read',
+    'achats.read',
+    'achats.write',
+    'immobilisations.read',
+    'immobilisations.write',
+    'tresorerie.read',
+    'tresorerie.write',
+    'analytique.read',
+    'analytique.write',
   ],
 };
 
