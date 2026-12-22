@@ -314,43 +314,58 @@ export class DashboardService {
     const in90 = this.addDays(now, 90);
 
     const [
-      lignesClasse5,
-      recentPayments,
-      recentPurchasePayments,
+      classe5Groups,
+      recentPaymentsAgg,
+      recentPurchasePaymentsAgg,
       unpaidClientInvoices,
       unpaidPurchaseInvoices,
       unpaidTvaDeclarations,
       unpaidExpenseReports,
       unpaidPayrollCycles,
     ] = await Promise.all([
-      (this.prisma as any).comptaEcritureLigne
-        ?.findMany({
-          where: {
-            ecriture: { tenantId, statut: 'VALIDEE' },
-            compte: { numeroCompte: { startsWith: '5' } },
-          },
-          include: { compte: { select: { numeroCompte: true, libelle: true } } },
-        })
-        .catch(() => []) ?? [],
+      (this.prisma as any)
+        .$queryRaw`
+          SELECT c.numero_compte AS "numeroCompte",
+                 c.libelle AS "libelle",
+                 COALESCE(SUM(l.montant_debit), 0) AS "totalDebit",
+                 COALESCE(SUM(l.montant_credit), 0) AS "totalCredit"
+          FROM compta_ecriture_ligne l
+          INNER JOIN compta_ecriture e ON e.id = l.ecriture_id
+          INNER JOIN compta_compte c ON c.id = l.compte_id
+          WHERE e.tenant_id = ${tenantId}
+            AND e.statut = 'VALIDEE'
+            AND c.tenant_id = ${tenantId}
+            AND c.numero_compte LIKE '5%'
+          GROUP BY c.numero_compte, c.libelle
+          ORDER BY c.numero_compte ASC
+        `
+        .catch(() => []),
       (this.prisma as any).payment
-        ?.findMany({
+        ?.aggregate({
           where: { tenantId, paidAt: { gte: thirtyDaysAgo } },
-          select: { amount: true },
+          _sum: { amount: true },
         })
-        .catch(() => []) ?? [],
+        .catch(() => ({ _sum: { amount: 0 } })) ?? { _sum: { amount: 0 } },
       (this.prisma as any).purchasePayment
-        ?.findMany({
+        ?.aggregate({
           where: { tenantId, paymentDate: { gte: thirtyDaysAgo } },
-          select: { amount: true },
+          _sum: { amount: true },
         })
-        .catch(() => []) ?? [],
+        .catch(() => ({ _sum: { amount: 0 } })) ?? { _sum: { amount: 0 } },
       (this.prisma as any).invoice
         ?.findMany({
           where: {
             tenantId,
             status: { in: ['SENT', 'PARTIALLY_PAID', 'OVERDUE'] },
           },
-          include: { client: { select: { name: true } } },
+          select: {
+            id: true,
+            number: true,
+            totalTtc: true,
+            amountPaid: true,
+            dueDate: true,
+            client: { select: { name: true } },
+          },
           orderBy: { dueDate: 'asc' },
           take: 200,
         })
@@ -361,7 +376,15 @@ export class DashboardService {
             tenantId,
             status: { in: ['VALIDATED', 'PARTIALLY_PAID'] },
           },
-          include: { supplier: { select: { name: true } } },
+          select: {
+            id: true,
+            internalNumber: true,
+            supplierInvoiceRef: true,
+            netAPayer: true,
+            amountPaid: true,
+            dueDate: true,
+            supplier: { select: { name: true } },
+          },
           orderBy: { dueDate: 'asc' },
           take: 200,
         })
@@ -401,14 +424,15 @@ export class DashboardService {
       string,
       { numeroCompte: string; libelle: string; solde: number }
     >();
-    for (const l of lignesClasse5 || []) {
-      const num = String(l.compte?.numeroCompte || '');
-      const delta = Number(l.montantDebit || 0) - Number(l.montantCredit || 0);
+    for (const g of classe5Groups || []) {
+      const num = String(g.numeroCompte || '');
+      if (!num) continue;
+      const delta = Number(g.totalDebit || 0) - Number(g.totalCredit || 0);
       if (num.startsWith('52') || num.startsWith('53')) soldeBanques += delta;
       else if (num.startsWith('57')) soldeCaisses += delta;
       const cur = comptesTresorerieMap.get(num) || {
         numeroCompte: num,
-        libelle: l.compte?.libelle || num,
+        libelle: g.libelle || num,
         solde: 0,
       };
       cur.solde += delta;
@@ -416,12 +440,8 @@ export class DashboardService {
     }
 
     const soldeActuel = Math.round(soldeBanques + soldeCaisses);
-    const encaissements30j = Math.round(
-      (recentPayments || []).reduce((s: number, p: any) => s + Number(p.amount || 0), 0),
-    );
-    const decaissements30j = Math.round(
-      (recentPurchasePayments || []).reduce((s: number, p: any) => s + Number(p.amount || 0), 0),
-    );
+    const encaissements30j = Math.round(Number(recentPaymentsAgg?._sum?.amount || 0));
+    const decaissements30j = Math.round(Number(recentPurchasePaymentsAgg?._sum?.amount || 0));
 
     type BucketKey = 'ECHU' | 'J0_30' | 'J31_60' | 'J61_90';
     const buckets: Record<

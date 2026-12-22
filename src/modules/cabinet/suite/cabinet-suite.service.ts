@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
-import { CabinetAuteurMessage, TenantType } from '@prisma/client';
+import { CabinetAuteurMessage, Prisma, TenantType } from '@prisma/client';
 
 @Injectable()
 export class CabinetSuiteService {
@@ -360,75 +360,77 @@ export class CabinetSuiteService {
     if (!groupe) throw new NotFoundException('Groupe introuvable.');
 
     const membres = groupe.membres || [];
-    const tenantIds = membres.map((m: any) => m.companyTenantId);
-    const tenants = tenantIds.length
-      ? await this.prisma.tenant.findMany({
-          where: { id: { in: tenantIds } },
-          select: { id: true, name: true },
-        })
-      : [];
-    const nameMap = new Map(tenants.map((t) => [t.id, t.name]));
+    const tenantIds: string[] = membres.map((m: any) => m.companyTenantId);
 
-    const entities: Array<{
-      companyTenantId: string;
-      companyName: string;
-      roleGroupe: string;
-      tauxDetention: number;
-      produits: number;
-      charges: number;
-      resultat: number;
-      tresorerie: number;
-      capitauxPropres: number;
-      intragroupe451_181: number;
-    }> = [];
+    const [tenants, aggRows] = tenantIds.length
+      ? await Promise.all([
+          this.prisma.tenant.findMany({
+            where: { id: { in: tenantIds } },
+            select: { id: true, name: true },
+          }),
+          (this.prisma as any)
+            .$queryRaw`
+              SELECT e.tenant_id AS "tenantId",
+                     COALESCE(SUM(CASE WHEN c.numero_compte LIKE '7%' THEN (l.montant_credit - l.montant_debit) ELSE 0 END), 0) AS "produits",
+                     COALESCE(SUM(CASE WHEN c.numero_compte LIKE '6%' THEN (l.montant_debit - l.montant_credit) ELSE 0 END), 0) AS "charges",
+                     COALESCE(SUM(CASE WHEN c.numero_compte LIKE '5%' THEN (l.montant_debit - l.montant_credit) ELSE 0 END), 0) AS "tresorerie",
+                     COALESCE(SUM(CASE WHEN c.numero_compte LIKE '10%' OR c.numero_compte LIKE '11%' OR c.numero_compte LIKE '12%' THEN (l.montant_credit - l.montant_debit) ELSE 0 END), 0) AS "capitauxPropres",
+                     COALESCE(SUM(CASE WHEN c.numero_compte LIKE '451%' OR c.numero_compte LIKE '181%' OR c.numero_compte LIKE '458%' THEN ABS(l.montant_debit - l.montant_credit) ELSE 0 END), 0) AS "intragroupe"
+              FROM compta_ecriture_ligne l
+              INNER JOIN compta_ecriture e ON e.id = l.ecriture_id
+              INNER JOIN compta_compte c ON c.id = l.compte_id
+              WHERE e.tenant_id IN (${Prisma.join(tenantIds)})
+                AND e.statut = 'VALIDEE'
+                AND c.tenant_id = e.tenant_id
+              GROUP BY e.tenant_id
+            `
+            .catch(() => []),
+        ])
+      : [[], []];
 
-    for (const m of membres) {
-      const lignes = await (this.prisma as any).comptaEcritureLigne
-        ?.findMany({
-          where: {
-            ecriture: { tenantId: m.companyTenantId, statut: 'VALIDEE' },
-          },
-          include: { compte: { select: { numeroCompte: true } } },
-        })
-        .catch(() => []) ?? [];
+    const nameMap = new Map<string, string>(tenants.map((t: any) => [t.id, t.name]));
+    const aggMap = new Map<
+      string,
+      { produits: number; charges: number; tresorerie: number; capitauxPropres: number; intragroupe: number }
+    >(
+      (aggRows || []).map((r: any) => [
+        String(r.tenantId),
+        {
+          produits: Number(r.produits || 0),
+          charges: Number(r.charges || 0),
+          tresorerie: Number(r.tresorerie || 0),
+          capitauxPropres: Number(r.capitauxPropres || 0),
+          intragroupe: Number(r.intragroupe || 0),
+        },
+      ]),
+    );
 
-      let produits = 0;
-      let charges = 0;
-      let tresorerie = 0;
-      let capitauxPropres = 0;
-      let intragroupe = 0;
-
-      for (const l of lignes) {
-        const num = String(l.compte?.numeroCompte || '');
-        const d = Number(l.montantDebit || 0);
-        const c = Number(l.montantCredit || 0);
-        if (num.startsWith('7')) produits += c - d;
-        else if (num.startsWith('6')) charges += d - c;
-        else if (num.startsWith('5')) tresorerie += d - c;
-        else if (num.startsWith('10') || num.startsWith('11') || num.startsWith('12')) capitauxPropres += c - d;
-        if (num.startsWith('451') || num.startsWith('181') || num.startsWith('458')) {
-          intragroupe += Math.abs(d - c);
-        }
-      }
-
+    const entities = membres.map((m: any) => {
+      const agg = aggMap.get(m.companyTenantId) || {
+        produits: 0,
+        charges: 0,
+        tresorerie: 0,
+        capitauxPropres: 0,
+        intragroupe: 0,
+      };
       const ratio =
         m.methodeConsolidation === 'INTEGRATION_PROPORTIONNELLE'
           ? Number(m.tauxDetention || 100) / 100
           : 1;
 
-      entities.push({
+      return {
         companyTenantId: m.companyTenantId,
         companyName: nameMap.get(m.companyTenantId) || m.companyTenantId.slice(0, 8),
         roleGroupe: m.roleGroupe,
         tauxDetention: Number(m.tauxDetention || 100),
-        produits: Math.round(produits * ratio),
-        charges: Math.round(charges * ratio),
-        resultat: Math.round((produits - charges) * ratio),
-        tresorerie: Math.round(tresorerie * ratio),
-        capitauxPropres: Math.round(capitauxPropres * ratio),
-        intragroupe451_181: Math.round(intragroupe),
-      });
-    }
+        produits: Math.round(agg.produits * ratio),
+        charges: Math.round(agg.charges * ratio),
+        resultat: Math.round((agg.produits - agg.charges) * ratio),
+        tresorerie: Math.round(agg.tresorerie * ratio),
+        capitauxPropres: Math.round(agg.capitauxPropres * ratio),
+        intragroupe451_181: Math.round(agg.intragroupe),
+      };
+    });
 
     const totaux = entities.reduce(
       (acc, e) => ({

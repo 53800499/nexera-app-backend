@@ -70,48 +70,54 @@ export class CabinetExpertEngineService {
   }
 
   private async getValidatedBalance(companyTenantId: string, exerciceId?: string) {
-    const where: any = {
-      ecriture: {
-        tenantId: companyTenantId,
-        statut: 'VALIDEE',
-        ...(exerciceId ? { exerciceId } : {}),
-      },
-    };
-    const lignes = await (this.prisma as any).comptaEcritureLigne.findMany({
-      where,
-      include: {
-        compte: { select: { id: true, numeroCompte: true, intitule: true } },
-        ecriture: {
-          select: {
-            id: true,
-            dateEcriture: true,
-            libelle: true,
-            numEcriture: true,
-            pieceRef: true,
-            statut: true,
-          },
-        },
-      },
+    const rows: Array<{
+      numeroCompte: string;
+      intitule: string;
+      debit: any;
+      credit: any;
+    }> = exerciceId
+      ? await (this.prisma as any).$queryRaw`
+          SELECT c.numero_compte AS "numeroCompte",
+                 c.libelle AS "intitule",
+                 COALESCE(SUM(l.montant_debit), 0) AS "debit",
+                 COALESCE(SUM(l.montant_credit), 0) AS "credit"
+          FROM compta_ecriture_ligne l
+          INNER JOIN compta_ecriture e ON e.id = l.ecriture_id
+          INNER JOIN compta_compte c ON c.id = l.compte_id
+          WHERE e.tenant_id = ${companyTenantId}
+            AND e.statut = 'VALIDEE'
+            AND e.exercice_id = ${exerciceId}
+            AND c.tenant_id = ${companyTenantId}
+          GROUP BY c.numero_compte, c.libelle
+        `
+      : await (this.prisma as any).$queryRaw`
+          SELECT c.numero_compte AS "numeroCompte",
+                 c.libelle AS "intitule",
+                 COALESCE(SUM(l.montant_debit), 0) AS "debit",
+                 COALESCE(SUM(l.montant_credit), 0) AS "credit"
+          FROM compta_ecriture_ligne l
+          INNER JOIN compta_ecriture e ON e.id = l.ecriture_id
+          INNER JOIN compta_compte c ON c.id = l.compte_id
+          WHERE e.tenant_id = ${companyTenantId}
+            AND e.statut = 'VALIDEE'
+            AND c.tenant_id = ${companyTenantId}
+          GROUP BY c.numero_compte, c.libelle
+        `;
+
+    const balance = (rows || []).map((r) => {
+      const debit = Math.round(Number(r.debit || 0) * 100) / 100;
+      const credit = Math.round(Number(r.credit || 0) * 100) / 100;
+      const solde = Math.round((debit - credit) * 100) / 100;
+      return {
+        numeroCompte: String(r.numeroCompte || ''),
+        intitule: String(r.intitule || ''),
+        debit,
+        credit,
+        solde,
+      };
     });
 
-    const byCompte = new Map<
-      string,
-      { numeroCompte: string; intitule: string; debit: number; credit: number; solde: number }
-    >();
-
-    for (const l of lignes) {
-      const num = String(l.compte?.numeroCompte || '');
-      const intitule = String(l.compte?.intitule || '');
-      const d = Number(l.montantDebit || 0);
-      const c = Number(l.montantCredit || 0);
-      const cur = byCompte.get(num) || { numeroCompte: num, intitule, debit: 0, credit: 0, solde: 0 };
-      cur.debit += d;
-      cur.credit += c;
-      cur.solde = cur.debit - cur.credit;
-      byCompte.set(num, cur);
-    }
-
-    return { lignes, balance: Array.from(byCompte.values()) };
+    return { balance };
   }
 
   private sumPrefixes(
@@ -139,7 +145,82 @@ export class CabinetExpertEngineService {
       ? new Date(exercice.dateDebut).getFullYear()
       : annee || new Date().getFullYear();
 
-    const { lignes, balance } = await this.getValidatedBalance(companyTenantId, exercice?.id);
+    const cutoff90 = new Date();
+    cutoff90.setDate(cutoff90.getDate() - 90);
+
+    // Exécution parallèle de tous les contrôles SQL (évite 6 RTT séquentiels vers Neon)
+    const [
+      { balance },
+      nonLettreesAnciennes,
+      nonValidees,
+      tvaDecls,
+      bulletins,
+      actifs,
+    ] = await Promise.all([
+      this.getValidatedBalance(companyTenantId, exercice?.id),
+      (this.prisma as any).comptaEcritureLigne
+        ?.findMany({
+          where: {
+            lettrageId: null,
+            compte: {
+              tenantId: companyTenantId,
+              OR: [
+                { numeroCompte: { startsWith: '401' } },
+                { numeroCompte: { startsWith: '411' } },
+              ],
+            },
+            ecriture: {
+              tenantId: companyTenantId,
+              statut: 'VALIDEE',
+              ...(exercice?.id ? { exerciceId: exercice.id } : {}),
+              dateEcriture: { lt: cutoff90 },
+            },
+          },
+          select: {
+            montantDebit: true,
+            montantCredit: true,
+            libelleLigne: true,
+            compte: { select: { numeroCompte: true } },
+            ecriture: { select: { libelle: true, dateEcriture: true } },
+          },
+          take: 100,
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).comptaEcriture
+        ?.findMany({
+          where: {
+            tenantId: companyTenantId,
+            ...(exercice?.id ? { exerciceId: exercice.id } : {}),
+            statut: { in: ['BROUILLON', 'EN_ATTENTE_VALIDATION', 'REJETEE'] },
+          },
+          select: {
+            id: true,
+            numEcriture: true,
+            statut: true,
+            libelle: true,
+            dateEcriture: true,
+          },
+          take: 25,
+          orderBy: { dateEcriture: 'desc' },
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).fiscalTvaDeclaration
+        ?.findMany({
+          where: { tenantId: companyTenantId },
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).rhBulletinPaie
+        ?.findMany({
+          where: { tenantId: companyTenantId },
+        })
+        .catch(() => []) ?? [],
+      (this.prisma as any).fixedAsset
+        ?.findMany({
+          where: { tenantId: companyTenantId, status: 'ACTIVE' },
+          include: { depreciations: true },
+        })
+        .catch(() => []) ?? [],
+    ]);
     const controls: AuditControlItem[] = [];
 
     // 1. Caisse créditrice (compte 57* avec solde créditeur)
@@ -229,17 +310,7 @@ export class CabinetExpertEngineService {
       })),
     });
 
-    // 4. Lignes tiers non lettrées > 90 jours
-    const cutoff90 = new Date();
-    cutoff90.setDate(cutoff90.getDate() - 90);
-    const nonLettreesAnciennes = lignes.filter(
-      (l: any) =>
-        (String(l.compte?.numeroCompte || '').startsWith('401') ||
-          String(l.compte?.numeroCompte || '').startsWith('411')) &&
-        !l.codeLettrage &&
-        l.ecriture?.dateEcriture &&
-        new Date(l.ecriture.dateEcriture) < cutoff90,
-    );
+    // 4. Lignes tiers non lettrées > 90 jours (filtrées directement en SQL)
     controls.push({
       code: 'AUD-04',
       categorie: 'Lettrage',
@@ -271,15 +342,6 @@ export class CabinetExpertEngineService {
     });
 
     // 5. Écritures non validées (BROUILLON / EN_ATTENTE_VALIDATION) sur l'exercice
-    const nonValidees = await (this.prisma as any).comptaEcriture.findMany({
-      where: {
-        tenantId: companyTenantId,
-        ...(exercice?.id ? { exerciceId: exercice.id } : {}),
-        statut: { in: ['BROUILLON', 'EN_ATTENTE_VALIDATION', 'REJETEE'] },
-      },
-      take: 25,
-      orderBy: { dateEcriture: 'desc' },
-    });
     controls.push({
       code: 'AUD-05',
       categorie: 'Clôture',
@@ -303,11 +365,6 @@ export class CabinetExpertEngineService {
 
     // 6. Cadrage TVA (CA comptable classe 70 vs déclarations TVA)
     const caComptable = this.sumPrefixes(balance, ['70'], 'CREDIT_MINUS_DEBIT');
-    const tvaDecls = await (this.prisma as any).fiscalTvaDeclaration
-      ?.findMany({
-        where: { tenantId: companyTenantId },
-      })
-      .catch(() => []) ?? [];
     const caDeclareTva = tvaDecls
       .filter((d: any) => {
         const y = d.annee || (d.periodeDebut ? new Date(d.periodeDebut).getFullYear() : exerciceAnnee);
@@ -331,11 +388,6 @@ export class CabinetExpertEngineService {
 
     // 7. Cadrage Paie (Comptes 66 vs Bulletins RH)
     const chargesPersonnel66 = this.sumPrefixes(balance, ['66'], 'DEBIT_MINUS_CREDIT');
-    const bulletins = await (this.prisma as any).rhBulletinPaie
-      ?.findMany({
-        where: { tenantId: companyTenantId },
-      })
-      .catch(() => []) ?? [];
     const masseSalarialeRh = bulletins
       .filter((b: any) => {
         const d = b.createdAt ? new Date(b.createdAt).getFullYear() : exerciceAnnee;
@@ -363,12 +415,6 @@ export class CabinetExpertEngineService {
     });
 
     // 8. Immobilisations sans dotation & doublons potentiels
-    const actifs = await (this.prisma as any).fixedAsset
-      ?.findMany({
-        where: { tenantId: companyTenantId, status: 'ACTIVE' },
-        include: { depreciations: true },
-      })
-      .catch(() => []) ?? [];
     const immoSansDotation = actifs.filter(
       (a: any) =>
         !(a.depreciations || []).some(
