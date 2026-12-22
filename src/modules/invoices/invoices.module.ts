@@ -19,9 +19,9 @@ import { InvoiceDomainEventHandler } from './handlers/invoice-domain-event.handl
 @Module({
   imports: [DatabaseModule, PaymentsModule, SettingsModule, DocumentsModule],
   controllers: [
-    InvoicesController,
     RecurringInvoicesController,
     PublicInvoicePortalController,
+    InvoicesController,
   ],
   providers: [
     InvoicesService,
