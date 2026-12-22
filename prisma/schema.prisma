@@ -6850,3 +6850,106 @@ model PlatformSetting {
 
   @@map("platform_settings")
 }
+
+
+// =========================================================================
+// MODULE ACHATS & FOURNISSEURS (PROCURE-TO-PAY) — V1.5
+// =========================================================================
+
+model Supplier {
+  id              String            @id @default(uuid())
+  tenantId        String            @map("tenant_id")
+  code            String            @map("code")
+  name            String            @map("name")
+  ifu             String?           @map("ifu")
+  rccm            String?           @map("rccm")
+  email           String?           @map("email")
+  phone           String?           @map("phone")
+  address         String?           @map("address")
+  country         String            @default("BJ") @map("country")
+  category        String            @default("MARCHANDISES") @map("category")
+  compteComptable String            @default("401100") @map("compte_comptable")
+  paymentTermDays Int               @default(30) @map("payment_term_days")
+  bankIban        String?           @map("bank_iban")
+  isActive        Boolean           @default(true) @map("is_active")
+  notes           String?           @map("notes")
+  createdAt       DateTime          @default(now()) @map("created_at")
+  updatedAt       DateTime          @updatedAt @map("updated_at")
+
+  invoices        PurchaseInvoice[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId, isActive])
+  @@map("suppliers")
+}
+
+model PurchaseInvoice {
+  id                 String                @id @default(uuid())
+  tenantId           String                @map("tenant_id")
+  supplierId         String                @map("supplier_id")
+  internalNumber     String                @map("internal_number")
+  supplierInvoiceRef String                @map("supplier_invoice_ref")
+  issueDate          DateTime              @map("issue_date")
+  dueDate            DateTime              @map("due_date")
+  nature             String                @default("BIENS") @map("nature")
+  status             String                @default("DRAFT") @map("status")
+  currency           String                @default("XOF") @map("currency")
+  totalHt            Float                 @default(0) @map("total_ht")
+  totalTva           Float                 @default(0) @map("total_tva")
+  tvaDeductible      Boolean               @default(true) @map("tva_deductible")
+  aibRate            Float                 @default(0) @map("aib_rate")
+  aibAmount          Float                 @default(0) @map("aib_amount")
+  totalTtc           Float                 @default(0) @map("total_ttc")
+  netAPayer          Float                 @default(0) @map("net_a_payer")
+  amountPaid         Float                 @default(0) @map("amount_paid")
+  notes              String?               @map("notes")
+  accountingEntryId  String?               @map("accounting_entry_id")
+  createdBy          String?               @map("created_by")
+  createdAt          DateTime              @default(now()) @map("created_at")
+  updatedAt          DateTime              @updatedAt @map("updated_at")
+
+  supplier           Supplier              @relation(fields: [supplierId], references: [id])
+  lines              PurchaseInvoiceLine[]
+  payments           PurchasePayment[]
+
+  @@unique([tenantId, internalNumber])
+  @@index([tenantId, status, dueDate])
+  @@index([tenantId, supplierId])
+  @@map("purchase_invoices")
+}
+
+model PurchaseInvoiceLine {
+  id                String          @id @default(uuid())
+  purchaseInvoiceId String          @map("purchase_invoice_id")
+  description       String          @map("description")
+  quantity          Float           @default(1) @map("quantity")
+  unitPriceHt       Float           @map("unit_price_ht")
+  tvaRate           Float           @default(18) @map("tva_rate")
+  accountNumber     String          @default("601100") @map("account_number")
+  totalHt           Float           @map("total_ht")
+  totalTva          Float           @map("total_tva")
+  totalTtc          Float           @map("total_ttc")
+
+  invoice           PurchaseInvoice @relation(fields: [purchaseInvoiceId], references: [id], onDelete: Cascade)
+
+  @@index([purchaseInvoiceId])
+  @@map("purchase_invoice_lines")
+}
+
+model PurchasePayment {
+  id                String          @id @default(uuid())
+  tenantId          String          @map("tenant_id")
+  purchaseInvoiceId String          @map("purchase_invoice_id")
+  paymentDate       DateTime        @map("payment_date")
+  amount            Float           @map("amount")
+  method            String          @default("VIREMENT") @map("method")
+  reference         String?         @map("reference")
+  notes             String?         @map("notes")
+  createdBy         String?         @map("created_by")
+  createdAt         DateTime        @default(now()) @map("created_at")
+
+  invoice           PurchaseInvoice @relation(fields: [purchaseInvoiceId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, purchaseInvoiceId])
+  @@map("purchase_payments")
+}
