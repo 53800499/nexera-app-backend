@@ -102,25 +102,34 @@ export class RecurringInvoicesService {
   }
 
   async findAll(tenantId: string, page = 1, limit = 50) {
+    const safePage = Math.max(1, Number(page) || 1);
+    const safeLimit = Math.min(100, Math.max(1, Number(limit) || 50));
     const where: Prisma.RecurringInvoiceWhereInput = { tenantId };
 
-    const [items, total] = await this.prisma.$transaction([
+    const [rawItems, total] = await Promise.all([
       this.prisma.recurringInvoice.findMany({
         where,
         include: this.recurringInclude,
         orderBy: { nextExecution: 'asc' },
-        skip: (page - 1) * limit,
-        take: limit,
+        skip: (safePage - 1) * safeLimit,
+        take: safeLimit,
       }),
       this.prisma.recurringInvoice.count({ where }),
     ]);
 
+    const items = rawItems.map((it: any) => ({
+      ...it,
+      nextExecutionDate: it.nextExecution,
+      templateInvoice: it.invoice,
+      client: it.invoice?.client || null,
+    }));
+
     return {
       items,
       total,
-      page,
-      limit,
-      totalPages: Math.ceil(total / limit),
+      page: safePage,
+      limit: safeLimit,
+      totalPages: Math.ceil(total / safeLimit),
     };
   }
 
