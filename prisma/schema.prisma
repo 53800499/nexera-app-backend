@@ -7009,3 +7009,29 @@ model FixedAssetDepreciation {
   @@index([fiscalYear, status])
   @@map("fixed_asset_depreciations")
 }
+
+// =========================================================================
+// DOSSIER KYC / LBC-FT CABINET (CONFORMITÉ OECCA) — V1.5
+// =========================================================================
+
+model CabinetKycDossier {
+  id                     String   @id @default(uuid())
+  cabinetEntiteId        String   @map("cabinet_entite_id")
+  cabinetClientMandatId  String   @unique @map("cabinet_client_mandat_id")
+  dirigeantNom           String   @map("dirigeant_nom")
+  pieceIdentiteType      String   @default("CIP") @map("piece_identite_type")
+  pieceIdentiteNumero    String?  @map("piece_identite_numero")
+  beneficiairesEffectifs String   @map("beneficiaires_effectifs")
+  ifuClient              String?  @map("ifu_client")
+  rccmClient             String?  @map("rccm_client")
+  niveauRisqueLbcFt      String   @default("FAIBLE") @map("niveau_risque_lbc_ft")
+  statutKyc              String   @default("A_COMPLETER") @map("statut_kyc")
+  dateVerification       DateTime @default(now()) @map("date_verification")
+  verifiePar             String?  @map("verifie_par")
+  notes                  String?  @map("notes")
+  createdAt              DateTime @default(now()) @map("created_at")
+  updatedAt              DateTime @updatedAt @map("updated_at")
+
+  @@index([cabinetEntiteId, statutKyc])
+  @@map("cabinet_kyc_dossiers")
+}
