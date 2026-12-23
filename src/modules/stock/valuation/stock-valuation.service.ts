@@ -127,6 +127,7 @@ export class StockValuationService {
         tenantId,
         occurredAt: new Date(),
         payload: {
+          reference: `VAL-${report.asOf}-${report.warehouseId || 'ALL'}`,
           asOf: report.asOf,
           totalValue: report.totals.totalValue,
           montantTotal: report.totals.totalValue,

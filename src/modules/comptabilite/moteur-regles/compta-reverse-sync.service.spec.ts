@@ -182,4 +182,113 @@ describe('ComptaReverseSyncService (Relations inverses Comptabilité -> Modules)
     expect(assetCreate).toHaveBeenCalledTimes(1);
     expect(cashMoveCreate).toHaveBeenCalledTimes(1);
   });
+
+  it('annule l’encaissement synchronisé et restaure la facture lors de la validation d’une contre-passation (EXT-...)', async () => {
+    const paymentUpdate = jest.fn().mockResolvedValue({ id: 'pay-1', isCancelled: true });
+    const invoiceUpdate = jest.fn().mockResolvedValue({ id: 'inv-1', status: InvoiceStatus.SENT });
+
+    const prismaMock: any = {
+      payment: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'pay-1',
+          amount: 500000,
+          imputations: [
+            {
+              amount: 500000,
+              invoice: {
+                id: 'inv-1',
+                totalTtc: 500000,
+                amountPaid: 500000,
+                amountDue: 0,
+              },
+            },
+          ],
+        }),
+      },
+      $transaction: jest.fn().mockImplementation(async (cb: any) =>
+        cb({
+          payment: { update: paymentUpdate },
+          invoice: { update: invoiceUpdate },
+        }),
+      ),
+    };
+
+    const service = new ComptaReverseSyncService(prismaMock, makeAuditMock() as any);
+    const res = await service.syncValidatedEcriture(
+      TENANT_ID,
+      {
+        id: 'ec-ext',
+        statut: 'VALIDEE',
+        origine: 'MANUELLE',
+        numEcriture: 'BQ-2026-00009',
+        refPiece: 'EXT-BQ-2026-00001',
+        libelle: 'Contre-passation BQ-2026-00001',
+        lignes: [{}, {}],
+      },
+      USER_ID,
+    );
+
+    expect(res.skipped).toBe(false);
+    expect(res.reason).toBe('EXTOURNE_HANDLED');
+    expect(res.syncedModules).toEqual([
+      expect.objectContaining({
+        module: 'ENCAISSEMENTS',
+        action: 'PAYMENT_CANCELLED_BY_EXTOURNE',
+        entityId: 'pay-1',
+      }),
+    ]);
+    expect(paymentUpdate).toHaveBeenCalledTimes(1);
+    expect(invoiceUpdate).toHaveBeenCalledWith({
+      where: { id: 'inv-1' },
+      data: { amountPaid: 0, amountDue: 500000, status: InvoiceStatus.SENT },
+    });
+  });
+
+  it('marque une dotation d’amortissement PLANNED comme POSTED lors d’une écriture manuelle 681/28', async () => {
+    const depUpdate = jest.fn().mockResolvedValue({ id: 'dep-1', status: 'POSTED' });
+    const prismaMock: any = {
+      fixedAssetDepreciation: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'dep-1',
+            fiscalYear: 2026,
+            annualAmount: 130000,
+            status: 'PLANNED',
+            asset: { id: 'a1', code: 'IMMO-001', name: 'PC Dell', depreciationAccount: '284400' },
+          },
+        ]),
+        update: depUpdate,
+      },
+    };
+
+    const service = new ComptaReverseSyncService(prismaMock, makeAuditMock() as any);
+    const res = await service.syncValidatedEcriture(
+      TENANT_ID,
+      {
+        id: 'ec-dep',
+        statut: 'VALIDEE',
+        origine: 'MANUELLE',
+        numEcriture: 'OD-2026-00010',
+        dateEcriture: new Date('2026-12-31'),
+        libelle: 'Dotation amortissement IMMO-001',
+        saisiPar: 'user-saisie',
+        creePar: 'user-saisie',
+        lignes: [
+          { compte: { numeroCompte: '681300' }, montantDebit: 130000, montantCredit: 0 },
+          { compte: { numeroCompte: '284400' }, montantDebit: 0, montantCredit: 130000 },
+        ],
+      },
+      USER_ID,
+    );
+
+    expect(res.syncedModules).toEqual([
+      expect.objectContaining({
+        module: 'IMMOBILISATIONS',
+        action: 'DEPRECIATION_MARKED_POSTED',
+        entityId: 'dep-1',
+        amount: 130000,
+      }),
+    ]);
+    expect(depUpdate).toHaveBeenCalledTimes(1);
+  });
 });

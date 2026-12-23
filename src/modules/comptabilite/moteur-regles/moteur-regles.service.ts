@@ -617,9 +617,13 @@ export class MoteurReglesService {
     const isPayroll = typeEvt.includes('payroll') || typeEvt.includes('rh');
     const isFiscalite = typeEvt.includes('fiscalite');
 
+    const isCashPayment =
+      payload.modePaiement === 'ESPECES' ||
+      String(payload.paymentMethod || '').toLowerCase() === 'cash';
+
     const preferredJournalCode = matchingRegle?.journalCible?.codeJournal || (
       typeEvt.includes('invoice') || isCreditNote ? 'VE' :
-      isPayment || typeEvt.includes('payee') || typeEvt.includes('acompte_paye') ? (payload.modePaiement === 'ESPECES' ? 'CA' : 'BQ') :
+      isPayment || typeEvt.includes('payee') || typeEvt.includes('acompte_paye') ? (isCashPayment ? 'CA' : 'BQ') :
       isPayroll ? 'PAIE' :
       isExpense ? 'NDF' : 'OD'
     );
@@ -633,7 +637,7 @@ export class MoteurReglesService {
         typeEvt === 'payment.cancelled' ? '4111' :
         typeEvt.includes('invoice.issued') ? '4111' :
         isCreditNote ? '7011' :
-        isPayment ? (payload.modePaiement === 'ESPECES' ? '5711' : '5211') :
+        isPayment ? (isCashPayment ? '5711' : '5211') :
         isStock ? '6031' :
         isPayroll ? '6611' :
         isExpense ? '6281' :
@@ -648,7 +652,7 @@ export class MoteurReglesService {
 
     if (!compteCreditId) {
       const defNum =
-        typeEvt === 'payment.cancelled' ? '5211' :
+        typeEvt === 'payment.cancelled' ? (isCashPayment ? '5711' : '5211') :
         typeEvt.includes('invoice.issued') ? '7011' :
         isCreditNote ? '4111' :
         isPayment ? '4111' :
@@ -668,7 +672,9 @@ export class MoteurReglesService {
     let montantTotal = Number(
       payload.montantTotal ||
       payload.montantTtc ||
+      payload.totalTtc ||
       payload.montant ||
+      payload.amount ||
       payload.totalValue ||
       payload.totalAdjustmentsValue ||
       0,

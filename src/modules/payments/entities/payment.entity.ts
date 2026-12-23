@@ -11,6 +11,7 @@ export class PaymentEntity {
     public readonly currency: string,
     public readonly paymentMethod: PaymentMethod,
     public readonly isCancelled: boolean,
+    public readonly reference?: string | null,
   ) {}
 
   static fromPrisma(payment: any): PaymentEntity {
@@ -22,6 +23,7 @@ export class PaymentEntity {
       payment.currency,
       payment.paymentMethod as PaymentMethod,
       payment.isCancelled,
+      payment.reference ?? null,
     );
   }
 

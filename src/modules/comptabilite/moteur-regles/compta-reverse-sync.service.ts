@@ -18,7 +18,7 @@ export interface ReverseSyncSummary {
 }
 
 const NON_SYNC_ORIGINS = new Set(['MOTEUR_REGLES', 'M4', 'M5', 'M7']);
-const AUTO_REF_PREFIXES = ['CAISSE-', 'PAY-ACH-', 'CESS-', 'DOT-', 'EXT-'];
+const AUTO_REF_PREFIXES = ['CAISSE-', 'PAY-ACH-', 'CESS-', 'DOT-'];
 
 /**
  * Synchronisation inverse Comptabilité -> Modules opérationnels (anti-boucle & idempotente).
@@ -63,6 +63,34 @@ export class ComptaReverseSyncService {
       return { skipped: true, reason: `ORIGIN_${ecriture.origine}`, syncedModules };
     }
     const refUpper = String(ecriture.refPiece || '').trim().toUpperCase();
+    // 1b. Cas spécial Contre-passation / Extourne (`EXT-<numOrigine>`) :
+    // annule l'encaissement synchronisé correspondant pour préserver la cohérence
+    if (refUpper.startsWith('EXT-')) {
+      const origNum = String(ecriture.refPiece || '').trim().slice(4).trim();
+      if (origNum) {
+        try {
+          const cancelled = await this.reverseSyncedClientPayment(
+            tenantId,
+            origNum,
+            ecriture.numEcriture || ecriture.id.slice(0, 8),
+          );
+          if (cancelled) syncedModules.push(cancelled);
+        } catch (err: any) {
+          this.logger.warn(`[ReverseSync][Extourne] ${err.message}`);
+        }
+      }
+      if (syncedModules.length > 0) {
+        await this.auditService
+          .tracer(tenantId, 'REVERSE_SYNC', 'REVERSE_SYNC_EXTOURNE', userId || 'SYSTEM', {
+            entiteType: 'ComptaEcriture',
+            entiteId: ecriture.id,
+            detailsJson: { refPiece: ecriture.refPiece, syncedModules },
+          })
+          .catch(() => {});
+      }
+      return { skipped: false, reason: 'EXTOURNE_HANDLED', syncedModules };
+    }
+
     if (AUTO_REF_PREFIXES.some((prefix) => refUpper.startsWith(prefix))) {
       return { skipped: true, reason: `AUTO_REF_${refUpper}`, syncedModules };
     }
@@ -93,6 +121,12 @@ export class ComptaReverseSyncService {
     );
     const debitAssetLines = lignes.filter(
       (l) => this.isFixedAssetAcquisitionAccount(l.compte?.numeroCompte) && Number(l.montantDebit || 0) > 0,
+    );
+    const debitDepreciationLines = lignes.filter(
+      (l) => this.startsWithAny(l.compte?.numeroCompte, ['681']) && Number(l.montantDebit || 0) > 0,
+    );
+    const creditDepreciationLines = lignes.filter(
+      (l) => this.startsWithAny(l.compte?.numeroCompte, ['28']) && Number(l.montantCredit || 0) > 0,
     );
     const debitTvaDueLines = lignes.filter(
       (l) => this.startsWithAny(l.compte?.numeroCompte, ['4441', '444']) && Number(l.montantDebit || 0) > 0,
@@ -170,6 +204,21 @@ export class ComptaReverseSyncService {
         syncedModules.push(...resList);
       } catch (err: any) {
         this.logger.warn(`[ReverseSync][Immobilisations] ${err.message}`);
+      }
+    }
+
+    // D2. Comptabilité -> Amortissements Immobilisations (681x Débit / 28x Crédit)
+    if (debitDepreciationLines.length > 0 && creditDepreciationLines.length > 0) {
+      try {
+        const res = await this.syncManualDepreciation(
+          tenantId,
+          ecriture,
+          entryDate,
+          creditDepreciationLines,
+        );
+        if (res) syncedModules.push(res);
+      } catch (err: any) {
+        this.logger.warn(`[ReverseSync][Amortissements] ${err.message}`);
       }
     }
 
@@ -316,6 +365,27 @@ export class ComptaReverseSyncService {
       if (matched) {
         matchedInvoiceId = matched.id;
         clientId = clientId || matched.clientId;
+      }
+    }
+
+    // Repli : correspondance unique par nom de client présent dans le libellé
+    if (!clientId && ecriture.libelle) {
+      const libUpper = String(ecriture.libelle).toUpperCase();
+      const clients: Array<{ id: string; companyName: string }> = await this.prisma.client
+        .findMany({
+          where: { tenantId, deletedAt: null },
+          select: { id: true, companyName: true },
+          take: 200,
+        })
+        .catch(() => [] as Array<{ id: string; companyName: string }>);
+      const matches = (clients || []).filter(
+        (c) =>
+          c.companyName &&
+          c.companyName.trim().length >= 4 &&
+          libUpper.includes(c.companyName.trim().toUpperCase()),
+      );
+      if (matches.length === 1) {
+        clientId = matches[0].id;
       }
     }
 
@@ -726,6 +796,103 @@ export class ComptaReverseSyncService {
       action: 'EXPENSE_REPORT_MARKED_PAID',
       entityId: match.id,
       amount,
+    };
+  }
+
+  private async reverseSyncedClientPayment(
+    tenantId: string,
+    origNum: string,
+    extourneNum: string,
+  ) {
+    const syncRef = `COMPTA-${origNum}`;
+    const payment = await this.prisma.payment.findFirst({
+      where: { tenantId, reference: syncRef, isCancelled: false },
+      include: { imputations: { include: { invoice: true } } },
+    });
+    if (!payment) return null;
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: {
+          isCancelled: true,
+          cancelledAt: new Date(),
+          cancelReason: `Contre-passation comptable (${extourneNum})`,
+        },
+      });
+
+      for (const imp of payment.imputations || []) {
+        const inv = imp.invoice;
+        if (!inv) continue;
+        const newPaid = Math.max(0, roundDownCent(Number(inv.amountPaid || 0) - Number(imp.amount || 0)));
+        const newDue = Math.max(0, roundDownCent(Number(inv.totalTtc || 0) - newPaid));
+        const newStatus =
+          newPaid <= 0.01
+            ? InvoiceStatus.SENT
+            : newDue <= 0.01
+            ? InvoiceStatus.PAID
+            : InvoiceStatus.PARTIAL;
+        await tx.invoice.update({
+          where: { id: inv.id },
+          data: { amountPaid: newPaid, amountDue: newDue, status: newStatus },
+        });
+      }
+    });
+
+    return {
+      module: 'ENCAISSEMENTS',
+      action: 'PAYMENT_CANCELLED_BY_EXTOURNE',
+      entityId: payment.id,
+      amount: payment.amount,
+    };
+  }
+
+  private async syncManualDepreciation(
+    tenantId: string,
+    ecriture: any,
+    entryDate: Date,
+    creditDepreciationLines: any[],
+  ) {
+    const fiscalYear = entryDate.getFullYear();
+    const totalAmount = roundDownCent(
+      creditDepreciationLines.reduce((s, l) => s + Number(l.montantCredit || 0), 0),
+    );
+    if (totalAmount <= 0) return null;
+
+    const plannedRows = await (this.prisma as any).fixedAssetDepreciation
+      ?.findMany({
+        where: {
+          fiscalYear,
+          status: 'PLANNED',
+          asset: { tenantId, status: 'ACTIVE' },
+        },
+        include: { asset: { select: { id: true, code: true, name: true, depreciationAccount: true } } },
+        take: 100,
+      })
+      .catch(() => []);
+
+    const haystack = `${ecriture.refPiece || ''} ${ecriture.libelle || ''}`.toUpperCase();
+    const match = (plannedRows || []).find((row: any) => {
+      const amtMatch = Math.abs(Number(row.annualAmount || 0) - totalAmount) <= 1;
+      const codeMatch = row.asset?.code && haystack.includes(String(row.asset.code).toUpperCase());
+      return codeMatch || amtMatch;
+    });
+    if (!match) return null;
+
+    await (this.prisma as any).fixedAssetDepreciation.update({
+      where: { id: match.id },
+      data: {
+        status: 'POSTED',
+        accountingEntryId: ecriture.id,
+        postedAt: entryDate,
+      },
+    });
+
+    return {
+      module: 'IMMOBILISATIONS',
+      action: 'DEPRECIATION_MARKED_POSTED',
+      entityId: match.id,
+      amount: totalAmount,
     };
   }
 }

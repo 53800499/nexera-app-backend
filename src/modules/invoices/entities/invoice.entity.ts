@@ -13,6 +13,7 @@ export class InvoiceEntity {
     public readonly invoiceType: InvoiceType,
     public readonly totalTtc: number,
     public readonly amountDue: number,
+    public readonly baseHt?: number,
   ) {}
 
   static fromPrisma(invoice: any): InvoiceEntity {
@@ -25,6 +26,7 @@ export class InvoiceEntity {
       invoice.invoiceType as InvoiceType,
       invoice.totalTtc,
       invoice.amountDue,
+      invoice.baseHt,
     );
   }
 
