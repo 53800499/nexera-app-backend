@@ -24,6 +24,7 @@ import { AnalytiqueController } from './analytique/analytique.controller';
 import { AnalytiqueService } from './analytique/analytique.service';
 
 import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integration-event.handler';
+import { ComptaReverseSyncService } from './moteur-regles/compta-reverse-sync.service';
 
 @Module({
   imports: [DatabaseModule],
@@ -48,6 +49,7 @@ import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integratio
     LettrageRapprochementService,
     MoteurReglesService,
     ComptaIntegrationEventHandler,
+    ComptaReverseSyncService,
     EtatsFinanciersService,
     FecService,
     AuditService,
@@ -63,6 +65,7 @@ import { ComptaIntegrationEventHandler } from './moteur-regles/compta-integratio
     LettrageRapprochementService,
     MoteurReglesService,
     ComptaIntegrationEventHandler,
+    ComptaReverseSyncService,
     EtatsFinanciersService,
     FecService,
     AuditService,

@@ -50,6 +50,9 @@ export class DashboardService {
       topArticleRows,
       unpaidForAging,
       upcomingDue,
+      accountingRows,
+      pendingEcrituresCount,
+      periodPaymentsAgg,
     ] = await Promise.all([
       this.prisma.invoice.findMany({
         where: issuedInvoiceFilter,
@@ -106,10 +109,81 @@ export class DashboardService {
         orderBy: { dueDate: 'asc' },
         take: 50,
       }),
+      (this.prisma as any)
+        .$queryRaw`
+          SELECT
+            COALESCE(SUM(CASE
+              WHEN e.date_ecriture >= ${period.from} AND e.date_ecriture <= ${period.to}
+               AND (c.numero_compte LIKE '70%' OR c.numero_compte LIKE '71%' OR c.numero_compte LIKE '72%' OR c.numero_compte LIKE '75%')
+              THEN l.montant_credit - l.montant_debit ELSE 0 END), 0) AS "caComptable",
+            COALESCE(SUM(CASE
+              WHEN e.date_ecriture >= ${period.from} AND e.date_ecriture <= ${period.to}
+               AND c.numero_compte LIKE '7%'
+              THEN l.montant_credit - l.montant_debit ELSE 0 END), 0) AS "produitsTotaux",
+            COALESCE(SUM(CASE
+              WHEN e.date_ecriture >= ${period.from} AND e.date_ecriture <= ${period.to}
+               AND c.numero_compte LIKE '6%'
+              THEN l.montant_debit - l.montant_credit ELSE 0 END), 0) AS "chargesComptables",
+            COALESCE(SUM(CASE
+              WHEN e.date_ecriture >= ${period.from} AND e.date_ecriture <= ${period.to}
+               AND (c.numero_compte LIKE '52%' OR c.numero_compte LIKE '53%' OR c.numero_compte LIKE '57%')
+              THEN l.montant_debit ELSE 0 END), 0) AS "encaissementsComptables",
+            COALESCE(SUM(CASE
+              WHEN e.date_ecriture >= ${period.from} AND e.date_ecriture <= ${period.to}
+               AND (c.numero_compte LIKE '52%' OR c.numero_compte LIKE '53%' OR c.numero_compte LIKE '57%')
+              THEN l.montant_credit ELSE 0 END), 0) AS "decaissementsComptables",
+            COALESCE(SUM(CASE
+              WHEN (c.numero_compte LIKE '52%' OR c.numero_compte LIKE '53%' OR c.numero_compte LIKE '57%')
+              THEN l.montant_debit - l.montant_credit ELSE 0 END), 0) AS "tresorerieComptable",
+            COALESCE(SUM(CASE
+              WHEN c.numero_compte LIKE '411%'
+              THEN l.montant_debit - l.montant_credit ELSE 0 END), 0) AS "creancesClients411",
+            COALESCE(SUM(CASE
+              WHEN c.numero_compte LIKE '401%'
+              THEN l.montant_credit - l.montant_debit ELSE 0 END), 0) AS "dettesFournisseurs401"
+          FROM compta_ecriture_ligne l
+          INNER JOIN compta_ecriture e ON e.id = l.ecriture_id
+          INNER JOIN compta_compte c ON c.id = l.compte_id
+          WHERE e.tenant_id = ${tenantId}
+            AND e.statut = 'VALIDEE'
+            AND c.tenant_id = ${tenantId}
+        `
+        .catch(() => []),
+      (this.prisma as any).comptaEcriture
+        ?.count({
+          where: {
+            tenantId,
+            statut: { in: ['BROUILLON', 'EN_ATTENTE_VALIDATION'] },
+          },
+        })
+        .catch(() => 0) ?? 0,
+      this.prisma.payment
+        .aggregate({
+          where: {
+            tenantId,
+            isCancelled: false,
+            paymentDate: { gte: period.from, lte: period.to },
+          },
+          _sum: { amount: true },
+          _count: true,
+        })
+        .catch(() => ({ _sum: { amount: 0 }, _count: 0 })),
     ]);
 
     const revenueHt = this.sumRevenueHt(periodInvoices);
     const previousRevenueHt = this.sumRevenueHt(previousInvoices);
+    const accRow = Array.isArray(accountingRows) && accountingRows[0] ? accountingRows[0] : {};
+    const caComptable = roundDownCent(Number(accRow.caComptable || 0));
+    const produitsTotaux = roundDownCent(Number(accRow.produitsTotaux || 0));
+    const chargesComptables = roundDownCent(Number(accRow.chargesComptables || 0));
+    const resultatNetComptable = roundDownCent(produitsTotaux - chargesComptables);
+    const encaissementsComptables = roundDownCent(Number(accRow.encaissementsComptables || 0));
+    const decaissementsComptables = roundDownCent(Number(accRow.decaissementsComptables || 0));
+    const tresorerieComptable = roundDownCent(Number(accRow.tresorerieComptable || 0));
+    const creancesClients411 = roundDownCent(Number(accRow.creancesClients411 || 0));
+    const dettesFournisseurs401 = roundDownCent(Number(accRow.dettesFournisseurs401 || 0));
+    const totalEncaisseCommercial = roundDownCent(Number(periodPaymentsAgg?._sum?.amount || 0));
+    const nbPaiementsPeriode = Number(periodPaymentsAgg?._count || 0);
 
     return {
       period: {
@@ -138,6 +212,23 @@ export class DashboardService {
           ? Math.max(0, -daysPastDue(inv.dueDate, new Date()))
           : 0,
       })),
+      accounting: {
+        caComptable,
+        chargesComptables,
+        resultatNetComptable,
+        tresorerieComptable,
+        encaissementsComptables,
+        decaissementsComptables,
+        creancesClients411,
+        dettesFournisseurs401,
+        ecrituresEnAttenteCount: Number(pendingEcrituresCount || 0),
+        ecartCaFactureVsCompta: roundDownCent(revenueHt - caComptable),
+      },
+      encaissements: {
+        totalEncaisseCommercial,
+        totalEncaisseComptable: encaissementsComptables,
+        nbPaiementsPeriode,
+      },
     };
   }
 
@@ -328,7 +419,34 @@ export class DashboardService {
           SELECT c.numero_compte AS "numeroCompte",
                  c.libelle AS "libelle",
                  COALESCE(SUM(l.montant_debit), 0) AS "totalDebit",
-                 COALESCE(SUM(l.montant_credit), 0) AS "totalCredit"
+                 COALESCE(SUM(l.montant_credit), 0) AS "totalCredit",
+                 COALESCE(SUM(CASE
+                   WHEN e.date_ecriture >= ${thirtyDaysAgo}
+                    AND e.evenement_source_id IS NULL
+                    AND e.origine NOT IN ('MOTEUR_REGLES', 'M4', 'M5', 'M7')
+                    AND COALESCE(e.ref_piece, '') NOT LIKE 'CAISSE-%'
+                    AND COALESCE(e.ref_piece, '') NOT LIKE 'PAY-ACH-%'
+                    AND (c.numero_compte LIKE '52%' OR c.numero_compte LIKE '53%' OR c.numero_compte LIKE '57%')
+                    AND NOT EXISTS (
+                      SELECT 1 FROM payments p
+                      WHERE p.tenant_id = ${tenantId}
+                        AND p.is_cancelled = false
+                        AND p.reference = CONCAT('COMPTA-', COALESCE(e.num_ecriture, LEFT(e.id, 8)))
+                    )
+                   THEN l.montant_debit ELSE 0 END), 0) AS "entreesDirectes30j",
+                 COALESCE(SUM(CASE
+                   WHEN e.date_ecriture >= ${thirtyDaysAgo}
+                    AND e.evenement_source_id IS NULL
+                    AND e.origine NOT IN ('MOTEUR_REGLES', 'M4', 'M5', 'M7')
+                    AND COALESCE(e.ref_piece, '') NOT LIKE 'CAISSE-%'
+                    AND COALESCE(e.ref_piece, '') NOT LIKE 'PAY-ACH-%'
+                    AND (c.numero_compte LIKE '52%' OR c.numero_compte LIKE '53%' OR c.numero_compte LIKE '57%')
+                    AND NOT EXISTS (
+                      SELECT 1 FROM purchase_payments pp
+                      WHERE pp.tenant_id = ${tenantId}
+                        AND pp.reference = CONCAT('COMPTA-', COALESCE(e.num_ecriture, LEFT(e.id, 8)))
+                    )
+                   THEN l.montant_credit ELSE 0 END), 0) AS "sortiesDirectes30j"
           FROM compta_ecriture_ligne l
           INNER JOIN compta_ecriture e ON e.id = l.ecriture_id
           INNER JOIN compta_compte c ON c.id = l.compte_id
@@ -340,23 +458,32 @@ export class DashboardService {
           ORDER BY c.numero_compte ASC
         `
         .catch(() => []),
-      (this.prisma as any).payment
-        ?.aggregate({
-          where: { tenantId, paidAt: { gte: thirtyDaysAgo } },
+      this.prisma.payment
+        .aggregate({
+          where: { tenantId, isCancelled: false, paymentDate: { gte: thirtyDaysAgo } },
           _sum: { amount: true },
         })
-        .catch(() => ({ _sum: { amount: 0 } })) ?? { _sum: { amount: 0 } },
+        .catch(() => ({ _sum: { amount: 0 } })),
       (this.prisma as any).purchasePayment
         ?.aggregate({
           where: { tenantId, paymentDate: { gte: thirtyDaysAgo } },
           _sum: { amount: true },
         })
         .catch(() => ({ _sum: { amount: 0 } })) ?? { _sum: { amount: 0 } },
-      (this.prisma as any).invoice
-        ?.findMany({
+      this.prisma.invoice
+        .findMany({
           where: {
             tenantId,
-            status: { in: ['SENT', 'PARTIALLY_PAID', 'OVERDUE'] },
+            invoiceType: { not: InvoiceType.PROFORMA },
+            status: {
+              in: [
+                InvoiceStatus.ISSUED,
+                InvoiceStatus.SENT,
+                InvoiceStatus.PARTIAL,
+                InvoiceStatus.OVERDUE,
+              ],
+            },
+            amountDue: { gt: 0.01 },
           },
           select: {
             id: true,
@@ -364,12 +491,12 @@ export class DashboardService {
             totalTtc: true,
             amountPaid: true,
             dueDate: true,
-            client: { select: { name: true } },
+            client: { select: { companyName: true } },
           },
           orderBy: { dueDate: 'asc' },
           take: 200,
         })
-        .catch(() => []) ?? [],
+        .catch(() => []),
       (this.prisma as any).purchaseInvoice
         ?.findMany({
           where: {
@@ -420,6 +547,8 @@ export class DashboardService {
 
     let soldeBanques = 0;
     let soldeCaisses = 0;
+    let encaissementsCompta30j = 0;
+    let decaissementsCompta30j = 0;
     const comptesTresorerieMap = new Map<
       string,
       { numeroCompte: string; libelle: string; solde: number }
@@ -430,6 +559,8 @@ export class DashboardService {
       const delta = Number(g.totalDebit || 0) - Number(g.totalCredit || 0);
       if (num.startsWith('52') || num.startsWith('53')) soldeBanques += delta;
       else if (num.startsWith('57')) soldeCaisses += delta;
+      encaissementsCompta30j += Number(g.entreesDirectes30j || 0);
+      decaissementsCompta30j += Number(g.sortiesDirectes30j || 0);
       const cur = comptesTresorerieMap.get(num) || {
         numeroCompte: num,
         libelle: g.libelle || num,
@@ -440,8 +571,11 @@ export class DashboardService {
     }
 
     const soldeActuel = Math.round(soldeBanques + soldeCaisses);
-    const encaissements30j = Math.round(Number(recentPaymentsAgg?._sum?.amount || 0));
-    const decaissements30j = Math.round(Number(recentPurchasePaymentsAgg?._sum?.amount || 0));
+    const encaissements30j =
+      Math.round(Number(recentPaymentsAgg?._sum?.amount || 0)) + Math.round(encaissementsCompta30j);
+    const decaissements30j =
+      Math.round(Number(recentPurchasePaymentsAgg?._sum?.amount || 0)) +
+      Math.round(decaissementsCompta30j);
 
     type BucketKey = 'ECHU' | 'J0_30' | 'J31_60' | 'J61_90';
     const buckets: Record<
@@ -482,7 +616,7 @@ export class DashboardService {
       echeancesEntrees.push({
         id: inv.id,
         reference: inv.number || inv.id.slice(0, 8),
-        tiers: inv.client?.name || 'Client',
+        tiers: (inv as any).client?.companyName || (inv as any).client?.name || 'Client',
         dueDate: d.toISOString(),
         montant: Math.round(restant),
       });

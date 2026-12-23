@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { AuditService } from '../etats-financiers/audit.service';
+import { ComptaReverseSyncService } from '../moteur-regles/compta-reverse-sync.service';
 import { ValidationDecisionDto, ValidationLotDto } from '../dto/compta.dto';
 
 @Injectable()
@@ -13,6 +14,7 @@ export class ValidationService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
+    private readonly reverseSyncService: ComptaReverseSyncService,
   ) {}
 
   /**
@@ -190,7 +192,12 @@ export class ValidationService {
     // 6. Mettre à jour le cache de solde compta_solde_periodique (EF-036)
     await this.updateSoldesPeriodiques(tenantId, ecriture.periodeId, ecriture.lignes);
 
-    return updated;
+    // 7. Synchronisation inverse Comptabilité -> Modules opérationnels (anti-boucle & idempotente)
+    const reverseSync = await this.reverseSyncService
+      .syncValidatedEcriture(tenantId, updated, userId)
+      .catch(() => ({ skipped: true, reason: 'ERROR', syncedModules: [] }));
+
+    return { ...updated, reverseSync };
   }
 
   async validerLot(tenantId: string, dto: ValidationLotDto, userId: string) {

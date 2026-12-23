@@ -127,11 +127,14 @@ describe('DashboardService.getTresorerieForecast (Étape 2.2 — Non-régression
       },
     );
 
-    const queryRawMock = jest.fn().mockImplementation(async (_strings: TemplateStringsArray, t1: string, t2: string) => {
-      expect(t1).toBe(TENANT_A);
-      expect(t2).toBe(TENANT_A);
+    const queryRawMock = jest.fn().mockImplementation(async (_strings: TemplateStringsArray, ...params: any[]) => {
+      const tenantParams = params.filter((p) => typeof p === 'string');
+      expect(tenantParams.length).toBeGreaterThanOrEqual(2);
+      for (const t of tenantParams) {
+        expect(t).toBe(TENANT_A);
+      }
       const filtered = syntheticLines.filter(
-        (l) => l.tenantId === t1 && l.statut === 'VALIDEE' && l.numeroCompte.startsWith('5'),
+        (l) => l.tenantId === TENANT_A && l.statut === 'VALIDEE' && l.numeroCompte.startsWith('5'),
       );
       const map = new Map<string, { numeroCompte: string; libelle: string; totalDebit: number; totalCredit: number }>();
       for (const l of filtered) {

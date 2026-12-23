@@ -1,0 +1,731 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { PaymentMethod } from '@prisma/client';
+import { PrismaService } from '../../../infrastructure/database/prisma.service';
+import { AuditService } from '../etats-financiers/audit.service';
+import { InvoiceStatus } from '../../invoices/enums/invoice-status.enum';
+import { InvoiceType } from '../../invoices/enums/invoice-type.enum';
+import { roundDownCent } from '../../../shared/utils/invoice-calculator';
+
+export interface ReverseSyncSummary {
+  skipped: boolean;
+  reason?: string;
+  syncedModules: Array<{
+    module: string;
+    action: string;
+    entityId?: string;
+    amount?: number;
+  }>;
+}
+
+const NON_SYNC_ORIGINS = new Set(['MOTEUR_REGLES', 'M4', 'M5', 'M7']);
+const AUTO_REF_PREFIXES = ['CAISSE-', 'PAY-ACH-', 'CESS-', 'DOT-', 'EXT-'];
+
+/**
+ * Synchronisation inverse Comptabilité -> Modules opérationnels (anti-boucle & idempotente).
+ * Exécutée lors de la validation définitive (statut = VALIDEE) d'une écriture manuelle/importée :
+ *  1. Débit 52x/53x/57x + Crédit 411x  -> Encaissement Client (Payment + imputation facture)
+ *  2. Débit 401x + Crédit 52x/53x/57x  -> Décaissement Fournisseur (PurchasePayment + facture achat)
+ *  3. Mouvement 57x / 53x              -> Journal de Caisse / Mobile Money ouvert (CashRegisterMovement)
+ *  4. Débit 21x/22x/23x/24x (hors 28/29) -> Fiche Immobilisation (FixedAsset)
+ *  5. Débit 4441x + Crédit 5x          -> Déclaration TVA marquée PAYEE si correspondance exacte
+ *  6. Débit 421x/467x + Crédit 5x      -> Note de frais approuvée marquée PAID si correspondance exacte
+ *
+ * Garanties :
+ *  - Jamais de ré-émission vers IntegrationEventBus (zéro boucle infinie).
+ *  - Idempotence stricte via référence `COMPTA-<numEcriture>` / `IMMO-<numEcriture>`.
+ *  - Non bloquant pour la validation légale OHADA (isolation try/catch par module).
+ */
+@Injectable()
+export class ComptaReverseSyncService {
+  private readonly logger = new Logger(ComptaReverseSyncService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
+  ) {}
+
+  async syncValidatedEcriture(
+    tenantId: string,
+    ecriture: any,
+    userId: string,
+  ): Promise<ReverseSyncSummary> {
+    const syncedModules: ReverseSyncSummary['syncedModules'] = [];
+
+    if (!ecriture || ecriture.statut !== 'VALIDEE') {
+      return { skipped: true, reason: 'NOT_VALIDATED', syncedModules };
+    }
+
+    // 1. Protection anti-boucle : ignorer les écritures générées automatiquement par les modules
+    if (ecriture.evenementSourceId) {
+      return { skipped: true, reason: 'HAS_EVENT_SOURCE', syncedModules };
+    }
+    if (NON_SYNC_ORIGINS.has(String(ecriture.origine || ''))) {
+      return { skipped: true, reason: `ORIGIN_${ecriture.origine}`, syncedModules };
+    }
+    const refUpper = String(ecriture.refPiece || '').trim().toUpperCase();
+    if (AUTO_REF_PREFIXES.some((prefix) => refUpper.startsWith(prefix))) {
+      return { skipped: true, reason: `AUTO_REF_${refUpper}`, syncedModules };
+    }
+    if (ecriture.saisiPar === tenantId && ecriture.creePar === tenantId) {
+      return { skipped: true, reason: 'SYSTEM_GENERATED_ENTRY', syncedModules };
+    }
+
+    const lignes: any[] = Array.isArray(ecriture.lignes) ? ecriture.lignes : [];
+    if (lignes.length < 2) {
+      return { skipped: true, reason: 'INSUFFICIENT_LINES', syncedModules };
+    }
+
+    const numRef = ecriture.numEcriture || ecriture.id.slice(0, 8);
+    const syncReference = `COMPTA-${numRef}`;
+    const entryDate = ecriture.dateEcriture ? new Date(ecriture.dateEcriture) : new Date();
+
+    const debitTresoLines = lignes.filter(
+      (l) => this.isTreasuryAccount(l.compte?.numeroCompte) && Number(l.montantDebit || 0) > 0,
+    );
+    const creditTresoLines = lignes.filter(
+      (l) => this.isTreasuryAccount(l.compte?.numeroCompte) && Number(l.montantCredit || 0) > 0,
+    );
+    const creditClientLines = lignes.filter(
+      (l) => this.startsWithAny(l.compte?.numeroCompte, ['411']) && Number(l.montantCredit || 0) > 0,
+    );
+    const debitSupplierLines = lignes.filter(
+      (l) => this.startsWithAny(l.compte?.numeroCompte, ['401']) && Number(l.montantDebit || 0) > 0,
+    );
+    const debitAssetLines = lignes.filter(
+      (l) => this.isFixedAssetAcquisitionAccount(l.compte?.numeroCompte) && Number(l.montantDebit || 0) > 0,
+    );
+    const debitTvaDueLines = lignes.filter(
+      (l) => this.startsWithAny(l.compte?.numeroCompte, ['4441', '444']) && Number(l.montantDebit || 0) > 0,
+    );
+    const debitExpenseReimbLines = lignes.filter(
+      (l) => this.startsWithAny(l.compte?.numeroCompte, ['421', '467']) && Number(l.montantDebit || 0) > 0,
+    );
+
+    // A. Comptabilité -> Encaissements (Payment + Imputation factures clients)
+    if (debitTresoLines.length > 0 && creditClientLines.length > 0) {
+      try {
+        const res = await this.syncClientPayment(
+          tenantId,
+          ecriture,
+          syncReference,
+          entryDate,
+          debitTresoLines,
+          creditClientLines,
+          userId,
+        );
+        if (res) syncedModules.push(res);
+      } catch (err: any) {
+        this.logger.warn(`[ReverseSync][Payments] ${err.message}`);
+      }
+    }
+
+    // B. Comptabilité -> Achats / Décaissements Fournisseurs (PurchasePayment)
+    if (debitSupplierLines.length > 0 && creditTresoLines.length > 0) {
+      try {
+        const res = await this.syncSupplierPayment(
+          tenantId,
+          ecriture,
+          syncReference,
+          entryDate,
+          debitSupplierLines,
+          creditTresoLines,
+          userId,
+        );
+        if (res) syncedModules.push(res);
+      } catch (err: any) {
+        this.logger.warn(`[ReverseSync][Achats] ${err.message}`);
+      }
+    }
+
+    // C. Comptabilité -> Journal de Caisse / Mobile Money ouvert
+    const cashLines = lignes.filter((l) =>
+      this.startsWithAny(l.compte?.numeroCompte, ['57', '53']),
+    );
+    if (cashLines.length > 0) {
+      try {
+        const res = await this.syncOpenCashSession(
+          tenantId,
+          ecriture,
+          syncReference,
+          cashLines,
+          userId,
+        );
+        if (res) syncedModules.push(res);
+      } catch (err: any) {
+        this.logger.warn(`[ReverseSync][Caisse] ${err.message}`);
+      }
+    }
+
+    // D. Comptabilité -> Immobilisations (Classe 21-24 hors 28/29)
+    if (debitAssetLines.length > 0) {
+      try {
+        const resList = await this.syncFixedAssets(
+          tenantId,
+          ecriture,
+          numRef,
+          entryDate,
+          debitAssetLines,
+          userId,
+        );
+        syncedModules.push(...resList);
+      } catch (err: any) {
+        this.logger.warn(`[ReverseSync][Immobilisations] ${err.message}`);
+      }
+    }
+
+    // E. Comptabilité -> Fiscalité TVA (règlement 4441 / 5x)
+    if (debitTvaDueLines.length > 0 && creditTresoLines.length > 0) {
+      try {
+        const res = await this.syncTvaSettlement(tenantId, debitTvaDueLines);
+        if (res) syncedModules.push(res);
+      } catch (err: any) {
+        this.logger.warn(`[ReverseSync][Fiscalite] ${err.message}`);
+      }
+    }
+
+    // F. Comptabilité -> Notes de frais (remboursement 421/467 / 5x)
+    if (debitExpenseReimbLines.length > 0 && creditTresoLines.length > 0) {
+      try {
+        const res = await this.syncExpenseReportSettlement(
+          tenantId,
+          ecriture,
+          debitExpenseReimbLines,
+        );
+        if (res) syncedModules.push(res);
+      } catch (err: any) {
+        this.logger.warn(`[ReverseSync][NotesFrais] ${err.message}`);
+      }
+    }
+
+    if (syncedModules.length > 0) {
+      await this.auditService
+        .tracer(tenantId, 'REVERSE_SYNC', 'REVERSE_SYNC_MODULES', userId || 'SYSTEM', {
+          entiteType: 'ComptaEcriture',
+          entiteId: ecriture.id,
+          detailsJson: { numEcriture: numRef, syncedModules },
+        })
+        .catch(() => {});
+    }
+
+    return { skipped: false, syncedModules };
+  }
+
+  private isTreasuryAccount(num?: string | null): boolean {
+    return this.startsWithAny(num, ['52', '53', '57']);
+  }
+
+  private isFixedAssetAcquisitionAccount(num?: string | null): boolean {
+    const s = String(num || '').trim();
+    if (!s || s.startsWith('28') || s.startsWith('29')) return false;
+    return this.startsWithAny(s, ['21', '22', '23', '24']);
+  }
+
+  private startsWithAny(num: string | null | undefined, prefixes: string[]): boolean {
+    const s = String(num || '').trim();
+    return prefixes.some((p) => s.startsWith(p));
+  }
+
+  private inferPaymentMethod(tresoAccount?: string | null): PaymentMethod {
+    const s = String(tresoAccount || '').trim();
+    if (s.startsWith('57')) return PaymentMethod.cash;
+    if (s.startsWith('52')) return PaymentMethod.wire;
+    return PaymentMethod.other;
+  }
+
+  private async syncClientPayment(
+    tenantId: string,
+    ecriture: any,
+    syncReference: string,
+    entryDate: Date,
+    debitTresoLines: any[],
+    creditClientLines: any[],
+    userId: string,
+  ) {
+    // Idempotence
+    const existing = await this.prisma.payment.findFirst({
+      where: { tenantId, reference: syncReference, isCancelled: false },
+      select: { id: true },
+    });
+    if (existing) return null;
+
+    const totalAmount = roundDownCent(
+      creditClientLines.reduce((s, l) => s + Number(l.montantCredit || 0), 0),
+    );
+    if (totalAmount <= 0) return null;
+
+    // 1. Résoudre le client via compte auxiliaire, référence facture ou libellé
+    let clientId: string | null = null;
+    let matchedInvoiceId: string | null = null;
+
+    const auxLine = creditClientLines.find((l) => l.compteAuxiliaire);
+    if (auxLine?.compteAuxiliaire?.tiersReferenceExterne) {
+      const c = await this.prisma.client.findFirst({
+        where: {
+          id: auxLine.compteAuxiliaire.tiersReferenceExterne,
+          tenantId,
+          deletedAt: null,
+        },
+        select: { id: true },
+      });
+      if (c) clientId = c.id;
+    }
+
+    if (!clientId && auxLine?.compteAuxiliaire?.libelle) {
+      const c = await this.prisma.client.findFirst({
+        where: {
+          tenantId,
+          deletedAt: null,
+          companyName: { contains: auxLine.compteAuxiliaire.libelle, mode: 'insensitive' },
+        },
+        select: { id: true },
+      });
+      if (c) clientId = c.id;
+    }
+
+    // Recherche d'une facture ouverte mentionnée dans refPiece ou libelle
+    const searchTokens = [ecriture.refPiece, ecriture.libelle]
+      .filter(Boolean)
+      .map((v) => String(v).trim())
+      .filter((v) => v.length >= 4);
+
+    if (searchTokens.length > 0) {
+      const openInvoices = await this.prisma.invoice.findMany({
+        where: {
+          tenantId,
+          ...(clientId ? { clientId } : {}),
+          invoiceType: { not: InvoiceType.PROFORMA },
+          status: {
+            in: [
+              InvoiceStatus.ISSUED,
+              InvoiceStatus.SENT,
+              InvoiceStatus.PARTIAL,
+              InvoiceStatus.OVERDUE,
+            ],
+          },
+          amountDue: { gt: 0.01 },
+        },
+        select: { id: true, number: true, clientId: true, amountDue: true },
+        orderBy: [{ dueDate: 'asc' }, { issueDate: 'asc' }],
+        take: 100,
+      });
+
+      const haystack = searchTokens.join(' ').toUpperCase();
+      const matched = openInvoices.find(
+        (inv) => inv.number && haystack.includes(inv.number.toUpperCase()),
+      );
+      if (matched) {
+        matchedInvoiceId = matched.id;
+        clientId = clientId || matched.clientId;
+      }
+    }
+
+    if (!clientId) return null;
+
+    // 2. Récupérer les factures ouvertes du client (facture ciblée en priorité, puis FIFO)
+    const openInvoices = await this.prisma.invoice.findMany({
+      where: {
+        tenantId,
+        clientId,
+        invoiceType: { not: InvoiceType.PROFORMA },
+        status: {
+          in: [
+            InvoiceStatus.ISSUED,
+            InvoiceStatus.SENT,
+            InvoiceStatus.PARTIAL,
+            InvoiceStatus.OVERDUE,
+          ],
+        },
+        amountDue: { gt: 0.01 },
+      },
+      orderBy: [{ dueDate: 'asc' }, { issueDate: 'asc' }],
+    });
+
+    const orderedInvoices = matchedInvoiceId
+      ? [
+          ...openInvoices.filter((i) => i.id === matchedInvoiceId),
+          ...openInvoices.filter((i) => i.id !== matchedInvoiceId),
+        ]
+      : openInvoices;
+
+    let remaining = totalAmount;
+    const allocations: Array<{ invoice: any; amount: number }> = [];
+    for (const inv of orderedInvoices) {
+      if (remaining <= 0.01) break;
+      const toApply = roundDownCent(Math.min(remaining, Number(inv.amountDue || 0)));
+      if (toApply > 0) {
+        allocations.push({ invoice: inv, amount: toApply });
+        remaining = roundDownCent(remaining - toApply);
+      }
+    }
+
+    const paymentMethod = this.inferPaymentMethod(debitTresoLines[0]?.compte?.numeroCompte);
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      const payment = await tx.payment.create({
+        data: {
+          tenantId,
+          clientId: clientId!,
+          reference: syncReference,
+          paymentDate: entryDate,
+          amount: totalAmount,
+          currency: 'XOF',
+          exchangeRate: 1,
+          paymentMethod,
+          unallocatedAmount: Math.max(0, remaining),
+          notes: `Synchronisé automatiquement depuis la comptabilité (${ecriture.numEcriture || syncReference}) — ${ecriture.libelle}`,
+          createdBy: userId || 'SYSTEM',
+        },
+      });
+
+      for (const alloc of allocations) {
+        await tx.paymentImputation.create({
+          data: {
+            tenantId,
+            paymentId: payment.id,
+            invoiceId: alloc.invoice.id,
+            amount: alloc.amount,
+          },
+        });
+
+        const newPaid = roundDownCent(Number(alloc.invoice.amountPaid || 0) + alloc.amount);
+        const newDue = Math.max(0, roundDownCent(Number(alloc.invoice.totalTtc || 0) - newPaid));
+        const newStatus = newDue <= 0.01 ? InvoiceStatus.PAID : InvoiceStatus.PARTIAL;
+
+        await tx.invoice.update({
+          where: { id: alloc.invoice.id },
+          data: {
+            amountPaid: newPaid,
+            amountDue: newDue,
+            status: newStatus,
+          },
+        });
+      }
+
+      return payment;
+    });
+
+    return {
+      module: 'ENCAISSEMENTS',
+      action: 'PAYMENT_CREATED',
+      entityId: created.id,
+      amount: totalAmount,
+    };
+  }
+
+  private async syncSupplierPayment(
+    tenantId: string,
+    ecriture: any,
+    syncReference: string,
+    entryDate: Date,
+    debitSupplierLines: any[],
+    creditTresoLines: any[],
+    userId: string,
+  ) {
+    const existing = await (this.prisma as any).purchasePayment?.findFirst({
+      where: { tenantId, reference: syncReference },
+      select: { id: true },
+    });
+    if (existing) return null;
+
+    const totalAmount = roundDownCent(
+      debitSupplierLines.reduce((s, l) => s + Number(l.montantDebit || 0), 0),
+    );
+    if (totalAmount <= 0) return null;
+
+    const auxLine = debitSupplierLines.find((l) => l.compteAuxiliaire);
+    let supplierId: string | null = null;
+    if (auxLine?.compteAuxiliaire?.tiersReferenceExterne) {
+      const sup = await (this.prisma as any).supplier?.findFirst({
+        where: { id: auxLine.compteAuxiliaire.tiersReferenceExterne, tenantId },
+        select: { id: true },
+      });
+      if (sup) supplierId = sup.id;
+    }
+
+    const openPurchases = await (this.prisma as any).purchaseInvoice?.findMany({
+      where: {
+        tenantId,
+        ...(supplierId ? { supplierId } : {}),
+        status: { in: ['VALIDATED', 'PARTIALLY_PAID'] },
+      },
+      orderBy: [{ dueDate: 'asc' }, { issueDate: 'asc' }],
+      take: 100,
+    });
+    if (!Array.isArray(openPurchases) || openPurchases.length === 0) return null;
+
+    const haystack = `${ecriture.refPiece || ''} ${ecriture.libelle || ''}`.toUpperCase();
+    let target = openPurchases.find(
+      (p: any) =>
+        (p.internalNumber && haystack.includes(String(p.internalNumber).toUpperCase())) ||
+        (p.supplierInvoiceRef && haystack.includes(String(p.supplierInvoiceRef).toUpperCase())),
+    );
+    if (!target && supplierId) {
+      target = openPurchases[0];
+    }
+    if (!target) return null;
+
+    const remainingBefore = Math.max(
+      0,
+      roundDownCent(Number(target.netAPayer || 0) - Number(target.amountPaid || 0)),
+    );
+    if (remainingBefore <= 0.01) return null;
+
+    const applied = roundDownCent(Math.min(totalAmount, remainingBefore));
+    const tresoAcc = String(creditTresoLines[0]?.compte?.numeroCompte || '');
+    const method = tresoAcc.startsWith('57')
+      ? 'ESPECES'
+      : tresoAcc.startsWith('53')
+      ? 'MOBILE_MONEY'
+      : 'VIREMENT';
+
+    const created = await this.prisma.$transaction(async (tx: any) => {
+      const pay = await tx.purchasePayment.create({
+        data: {
+          tenantId,
+          purchaseInvoiceId: target.id,
+          paymentDate: entryDate,
+          amount: applied,
+          method,
+          reference: syncReference,
+          notes: `Synchronisé depuis la comptabilité (${ecriture.numEcriture || syncReference})`,
+          createdBy: userId || 'SYSTEM',
+        },
+      });
+      const newPaid = roundDownCent(Number(target.amountPaid || 0) + applied);
+      const newStatus =
+        newPaid >= Number(target.netAPayer || 0) - 0.01 ? 'PAID' : 'PARTIALLY_PAID';
+      await tx.purchaseInvoice.update({
+        where: { id: target.id },
+        data: { amountPaid: newPaid, status: newStatus },
+      });
+      return pay;
+    });
+
+    return {
+      module: 'ACHATS',
+      action: 'PURCHASE_PAYMENT_CREATED',
+      entityId: created.id,
+      amount: applied,
+    };
+  }
+
+  private async syncOpenCashSession(
+    tenantId: string,
+    ecriture: any,
+    syncReference: string,
+    cashLines: any[],
+    userId: string,
+  ) {
+    const existing = await (this.prisma as any).cashRegisterMovement?.findFirst({
+      where: { tenantId, reference: syncReference },
+      select: { id: true },
+    });
+    if (existing) return null;
+
+    const firstNum = String(cashLines[0]?.compte?.numeroCompte || '');
+    const expectedType = firstNum.startsWith('53') ? 'MOBILE_MONEY' : 'CAISSE';
+
+    const session = await (this.prisma as any).cashRegisterSession?.findFirst({
+      where: { tenantId, statut: 'OUVERTE', typeCompte: expectedType },
+      orderBy: { dateSession: 'desc' },
+    });
+    if (!session) return null;
+
+    let addedEntrees = 0;
+    let addedSorties = 0;
+    for (const l of cashLines) {
+      const debit = roundDownCent(Number(l.montantDebit || 0));
+      const credit = roundDownCent(Number(l.montantCredit || 0));
+      if (debit > 0) {
+        await (this.prisma as any).cashRegisterMovement.create({
+          data: {
+            sessionId: session.id,
+            tenantId,
+            sens: 'ENTREE',
+            montant: debit,
+            libelle: `[Compta ${ecriture.numEcriture || ''}] ${l.libelleLigne || ecriture.libelle}`.trim(),
+            reference: syncReference,
+            mode: expectedType === 'MOBILE_MONEY' ? 'MOBILE_MONEY' : 'ESPECES',
+            createdBy: userId || 'SYSTEM',
+          },
+        });
+        addedEntrees += debit;
+      }
+      if (credit > 0) {
+        await (this.prisma as any).cashRegisterMovement.create({
+          data: {
+            sessionId: session.id,
+            tenantId,
+            sens: 'SORTIE',
+            montant: credit,
+            libelle: `[Compta ${ecriture.numEcriture || ''}] ${l.libelleLigne || ecriture.libelle}`.trim(),
+            reference: syncReference,
+            mode: expectedType === 'MOBILE_MONEY' ? 'MOBILE_MONEY' : 'ESPECES',
+            createdBy: userId || 'SYSTEM',
+          },
+        });
+        addedSorties += credit;
+      }
+    }
+
+    if (addedEntrees <= 0 && addedSorties <= 0) return null;
+
+    const totalEntrees = roundDownCent(Number(session.totalEntrees || 0) + addedEntrees);
+    const totalSorties = roundDownCent(Number(session.totalSorties || 0) + addedSorties);
+    const soldeTheorique = roundDownCent(
+      Number(session.soldeOuverture || 0) + totalEntrees - totalSorties,
+    );
+
+    await (this.prisma as any).cashRegisterSession.update({
+      where: { id: session.id },
+      data: { totalEntrees, totalSorties, soldeTheorique },
+    });
+
+    return {
+      module: 'TRESORERIE_CAISSE',
+      action: 'CASH_MOVEMENT_SYNCED',
+      entityId: session.id,
+      amount: roundDownCent(addedEntrees - addedSorties),
+    };
+  }
+
+  private async syncFixedAssets(
+    tenantId: string,
+    ecriture: any,
+    numRef: string,
+    entryDate: Date,
+    debitAssetLines: any[],
+    userId: string,
+  ) {
+    const results: ReverseSyncSummary['syncedModules'] = [];
+
+    for (let i = 0; i < debitAssetLines.length; i++) {
+      const l = debitAssetLines[i];
+      const montant = roundDownCent(Number(l.montantDebit || 0));
+      if (montant <= 0) continue;
+
+      const code = `IMMO-${numRef}${debitAssetLines.length > 1 ? `-${i + 1}` : ''}`.slice(0, 40);
+      const exists = await (this.prisma as any).fixedAsset?.findFirst({
+        where: { tenantId, code },
+        select: { id: true },
+      });
+      if (exists) continue;
+
+      const accNum = String(l.compte?.numeroCompte || '244200');
+      const category = accNum.startsWith('21')
+        ? 'INCORPORELLE'
+        : accNum.startsWith('22')
+        ? 'TERRAIN'
+        : accNum.startsWith('23')
+        ? 'CONSTRUCTION'
+        : accNum.startsWith('245')
+        ? 'MATERIEL_TRANSPORT'
+        : 'MATERIEL_BUREAU_INFO';
+      const depreciationAccount = accNum.length >= 4 ? `28${accNum.slice(1, 5)}`.padEnd(6, '0') : '284400';
+
+      const created = await (this.prisma as any).fixedAsset?.create({
+        data: {
+          tenantId,
+          code,
+          name: (l.libelleLigne || ecriture.libelle || `Immobilisation ${accNum}`).slice(0, 180),
+          category,
+          acquisitionDate: entryDate,
+          serviceDate: entryDate,
+          acquisitionValue: montant,
+          residualValue: 0,
+          usefulLifeYears: category === 'CONSTRUCTION' ? 20 : category === 'TERRAIN' ? 1 : 5,
+          depreciationMethod: 'LINEAIRE',
+          assetAccount: accNum,
+          depreciationAccount,
+          expenseAccount: accNum.startsWith('21') ? '681200' : '681300',
+          status: 'ACTIVE',
+          notes: `Créée automatiquement depuis l'écriture comptable ${numRef}`,
+          createdBy: userId || 'SYSTEM',
+        },
+      });
+
+      if (created) {
+        results.push({
+          module: 'IMMOBILISATIONS',
+          action: 'FIXED_ASSET_CREATED',
+          entityId: created.id,
+          amount: montant,
+        });
+      }
+    }
+
+    return results;
+  }
+
+  private async syncTvaSettlement(tenantId: string, debitTvaDueLines: any[]) {
+    const amount = roundDownCent(
+      debitTvaDueLines.reduce((s, l) => s + Number(l.montantDebit || 0), 0),
+    );
+    if (amount <= 0) return null;
+
+    const pending = await (this.prisma as any).fiscalTvaDeclaration
+      ?.findMany({
+        where: { tenantId, statut: { in: ['LIQUIDEE', 'DECLAREE', 'VALIDEE'] } },
+        orderBy: { createdAt: 'asc' },
+        take: 10,
+      })
+      .catch(() => []);
+
+    const match = (pending || []).find(
+      (d: any) => Math.abs(Number(d.tvaAPayer || d.soldeAPayer || 0) - amount) <= 1,
+    );
+    if (!match) return null;
+
+    await (this.prisma as any).fiscalTvaDeclaration.update({
+      where: { id: match.id },
+      data: { statut: 'PAYEE' },
+    });
+
+    return {
+      module: 'FISCALITE_TVA',
+      action: 'TVA_MARKED_PAID',
+      entityId: match.id,
+      amount,
+    };
+  }
+
+  private async syncExpenseReportSettlement(
+    tenantId: string,
+    ecriture: any,
+    debitLines: any[],
+  ) {
+    const amount = roundDownCent(
+      debitLines.reduce((s, l) => s + Number(l.montantDebit || 0), 0),
+    );
+    if (amount <= 0) return null;
+
+    const pending = await (this.prisma as any).expenseReport
+      ?.findMany({
+        where: { tenantId, status: { in: ['APPROVED', 'VALIDATED'] } },
+        orderBy: { updatedAt: 'asc' },
+        take: 20,
+      })
+      .catch(() => []);
+
+    const haystack = `${ecriture.refPiece || ''} ${ecriture.libelle || ''}`.toUpperCase();
+    const match = (pending || []).find((r: any) => {
+      const m = Number(r.totalAmount || r.montantTotal || 0);
+      const exactAmount = Math.abs(m - amount) <= 1;
+      const refMatch = r.reference && haystack.includes(String(r.reference).toUpperCase());
+      return refMatch || exactAmount;
+    });
+    if (!match) return null;
+
+    await (this.prisma as any).expenseReport.update({
+      where: { id: match.id },
+      data: { status: 'PAID' },
+    });
+
+    return {
+      module: 'NOTES_FRAIS',
+      action: 'EXPENSE_REPORT_MARKED_PAID',
+      entityId: match.id,
+      amount,
+    };
+  }
+}
