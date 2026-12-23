@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
@@ -31,6 +32,7 @@ import { DEFAULT_PAGE_SIZE } from '../../shared/utils/pagination.util';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditEntityType } from '../audit/enums/audit.enum';
 import { RemindersService } from '../reminders/reminders.service';
+import { ComptaReverseSyncService } from '../comptabilite/moteur-regles/compta-reverse-sync.service';
 
 type OpenInvoice = {
   id: string;
@@ -49,11 +51,14 @@ type OpenInvoice = {
 
 @Injectable()
 export class PaymentsService {
+  private readonly syncedTenants = new Set<string>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly paymentEventBus: PaymentEventBus,
     private readonly remindersService: RemindersService,
     private readonly auditService: AuditService,
+    @Optional() private readonly reverseSyncService?: ComptaReverseSyncService,
   ) {}
 
   private readonly paymentInclude = {
@@ -108,6 +113,16 @@ export class PaymentsService {
     clientId?: string,
     includeCancelled = false,
   ) {
+    // Rattrapage idempotent (1 fois par tenant au démarrage) des encaissements validés en comptabilité
+    if (this.reverseSyncService && tenantId && !this.syncedTenants.has(tenantId)) {
+      this.syncedTenants.add(tenantId);
+      await this.reverseSyncService
+        .resyncAllValidatedEcritures(tenantId, 'SYSTEM_PAYMENTS_SYNC')
+        .catch(() => {
+          this.syncedTenants.delete(tenantId);
+        });
+    }
+
     const where: Prisma.PaymentWhereInput = {
       tenantId,
       ...(clientId ? { clientId } : {}),
