@@ -430,7 +430,7 @@ export class DashboardService {
                     AND NOT EXISTS (
                       SELECT 1 FROM payments p
                       WHERE p.tenant_id = ${tenantId}
-                        AND p.is_cancelled = false
+                        AND p."isCancelled" = false
                         AND p.reference = CONCAT('COMPTA-', COALESCE(e.num_ecriture, LEFT(e.id, 8)))
                     )
                    THEN l.montant_debit ELSE 0 END), 0) AS "entreesDirectes30j",

@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { PaymentMethod } from '@prisma/client';
+import { ClientType, PaymentMethod } from '@prisma/client';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { AuditService } from '../etats-financiers/audit.service';
 import { InvoiceStatus } from '../../invoices/enums/invoice-status.enum';
@@ -368,7 +368,28 @@ export class ComptaReverseSyncService {
       }
     }
 
-    // Repli : correspondance unique par nom de client présent dans le libellé
+    // Repli 1 : correspondance via le libellé du sous-compte 411x (ex. "CLIENT BIO TOBERT" -> "BIO TOBERT")
+    const firstClientAcc = creditClientLines[0]?.compte;
+    const rawAccountLabel = String(firstClientAcc?.libelle || '')
+      .replace(/^(CLIENT|CLIENTS|CLT)\s*[-:–]?\s*/i, '')
+      .trim();
+    const accNumber = String(firstClientAcc?.numeroCompte || '4111').trim();
+
+    if (!clientId && rawAccountLabel.length >= 2) {
+      const byAccName = await this.prisma.client
+        .findFirst({
+          where: {
+            tenantId,
+            deletedAt: null,
+            companyName: { contains: rawAccountLabel, mode: 'insensitive' },
+          },
+          select: { id: true },
+        })
+        .catch(() => null);
+      if (byAccName) clientId = byAccName.id;
+    }
+
+    // Repli 2 : correspondance unique par nom de client présent dans le libellé
     if (!clientId && ecriture.libelle) {
       const libUpper = String(ecriture.libelle).toUpperCase();
       const clients: Array<{ id: string; companyName: string }> = await this.prisma.client
@@ -386,6 +407,41 @@ export class ComptaReverseSyncService {
       );
       if (matches.length === 1) {
         clientId = matches[0].id;
+      }
+    }
+
+    // Repli 3 : création automatique de la fiche Client depuis le compte 411x (garantit la synchro Encaissements même si le dossier n'a pas encore de clients commerciaux)
+    if (!clientId) {
+      const autoCode = `CLI-${accNumber.replace(/[^A-Z0-9]/gi, '').toUpperCase() || '411'}`.slice(0, 30);
+      const existingByCode = await this.prisma.client
+        .findFirst({
+          where: { tenantId, code: autoCode, deletedAt: null },
+          select: { id: true },
+        })
+        .catch(() => null);
+      if (existingByCode) {
+        clientId = existingByCode.id;
+      } else {
+        const companyName =
+          auxLine?.compteAuxiliaire?.libelle?.trim() ||
+          rawAccountLabel ||
+          `Client ${accNumber}`;
+        const autoClient = await this.prisma.client
+          .create({
+            data: {
+              tenantId,
+              code: autoCode,
+              clientType: ClientType.company,
+              companyName: companyName.slice(0, 180),
+              billingAddress: { street: '', city: '', country: 'BJ' },
+              defaultCurrency: 'XOF',
+              notes: `Créé automatiquement depuis le compte comptable ${accNumber}`,
+              createdBy: userId || 'SYSTEM',
+            },
+            select: { id: true },
+          })
+          .catch(() => null);
+        if (autoClient) clientId = autoClient.id;
       }
     }
 
@@ -893,6 +949,43 @@ export class ComptaReverseSyncService {
       action: 'DEPRECIATION_MARKED_POSTED',
       entityId: match.id,
       amount: totalAmount,
+    };
+  }
+
+  /**
+   * Resynchronisation rétroactive & idempotente de toutes les écritures validées
+   * d'un tenant (utile pour les écritures validées avant l'activation du moteur inverse).
+   */
+  async resyncAllValidatedEcritures(tenantId: string, userId: string) {
+    const ecritures = await (this.prisma as any).comptaEcriture.findMany({
+      where: {
+        tenantId,
+        statut: 'VALIDEE',
+        evenementSourceId: null,
+        origine: { in: ['MANUELLE', 'MODELE', 'IMPORT_HISTORIQUE'] },
+      },
+      include: {
+        lignes: { include: { compte: true, compteAuxiliaire: true } },
+        journal: true,
+      },
+      orderBy: [{ dateEcriture: 'asc' }, { creeLe: 'asc' }],
+    });
+
+    const synced: Array<{ ecritureId: string; numEcriture: string | null; modules: any[] }> = [];
+    for (const e of ecritures || []) {
+      const res = await this.syncValidatedEcriture(tenantId, e, userId);
+      if (res.syncedModules.length > 0) {
+        synced.push({
+          ecritureId: e.id,
+          numEcriture: e.numEcriture,
+          modules: res.syncedModules,
+        });
+      }
+    }
+    return {
+      scannedCount: (ecritures || []).length,
+      syncedCount: synced.length,
+      synced,
     };
   }
 }

@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { DatabaseModule } from '../../infrastructure/database/database.module';
+import { ComptabiliteModule } from '../comptabilite/comptabilite.module';
 import {
   CabinetAccessController,
   CabinetController,
@@ -27,6 +28,7 @@ import { CabinetExpertEngineService } from './expert/cabinet-expert-engine.servi
 @Module({
   imports: [
     DatabaseModule,
+    ComptabiliteModule,
     JwtModule.registerAsync({
       useFactory: (config: ConfigService) => ({
         secret: config.get<string>('JWT_SECRET') || 'jwt-secret',

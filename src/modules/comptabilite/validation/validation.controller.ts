@@ -15,6 +15,7 @@ import { Permissions } from '../../../common/decorators/permissions.decorator';
 import { ValidationDecisionDto, ValidationLotDto } from '../dto/compta.dto';
 import { ValidationService } from './validation.service';
 import { EcrituresService } from '../ecritures/ecritures.service';
+import { ComptaReverseSyncService } from '../moteur-regles/compta-reverse-sync.service';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 
 @ApiTags('compta-validation')
@@ -25,6 +26,7 @@ export class ValidationController {
   constructor(
     private readonly validationService: ValidationService,
     private readonly ecrituresService: EcrituresService,
+    private readonly reverseSyncService: ComptaReverseSyncService,
     private readonly prisma: PrismaService,
   ) {}
 
@@ -77,6 +79,14 @@ export class ValidationController {
       dto,
       userId,
     );
+  }
+
+  @Post('resync-modules')
+  @Permissions('compta.ecritures.validate')
+  async resyncModules(@Request() req: any) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    const userId = req.user?.id || req.user?.userId || req.user?.sub || 'SYSTEM';
+    return this.reverseSyncService.resyncAllValidatedEcritures(tenantId, userId);
   }
 
   @Post('lot')

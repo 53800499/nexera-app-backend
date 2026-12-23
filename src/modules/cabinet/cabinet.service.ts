@@ -8,6 +8,7 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { TenantType } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
+import { ComptaReverseSyncService } from '../comptabilite/moteur-regles/compta-reverse-sync.service';
 import { CabinetMessages } from './constants/cabinet-messages';
 import {
   generateCabinetInviteCode,
@@ -25,6 +26,7 @@ export class CabinetService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly jwtService?: JwtService,
+    @Optional() private readonly reverseSyncService?: ComptaReverseSyncService,
   ) {}
 
   private async assertCabinetTenant(cabinetTenantId: string) {
@@ -679,6 +681,10 @@ export class CabinetService {
         modifiePar: actorId,
         versionVerrou: { increment: 1 },
       },
+      include: {
+        lignes: { include: { compte: true, compteAuxiliaire: true } },
+        journal: true,
+      },
     });
 
     await (this.prisma as any).comptaValidationHistorique
@@ -691,9 +697,16 @@ export class CabinetService {
       })
       .catch(() => {});
 
+    const reverseSync = this.reverseSyncService
+      ? await this.reverseSyncService
+          .syncValidatedEcriture(companyTenantId, updated, actorId)
+          .catch(() => ({ skipped: true, reason: 'ERROR', syncedModules: [] }))
+      : { skipped: true, reason: 'NO_SERVICE', syncedModules: [] };
+
     return {
       message: `Écriture ${numEcriture} validée définitivement.`,
       ecriture: updated,
+      reverseSync,
     };
   }
 
