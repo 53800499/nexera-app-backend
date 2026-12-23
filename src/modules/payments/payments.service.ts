@@ -51,8 +51,6 @@ type OpenInvoice = {
 
 @Injectable()
 export class PaymentsService {
-  private readonly syncedTenants = new Set<string>();
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly paymentEventBus: PaymentEventBus,
@@ -114,13 +112,8 @@ export class PaymentsService {
     includeCancelled = false,
   ) {
     // Rattrapage idempotent (1 fois par tenant au démarrage) des encaissements validés en comptabilité
-    if (this.reverseSyncService && tenantId && !this.syncedTenants.has(tenantId)) {
-      this.syncedTenants.add(tenantId);
-      await this.reverseSyncService
-        .resyncAllValidatedEcritures(tenantId, 'SYSTEM_PAYMENTS_SYNC')
-        .catch(() => {
-          this.syncedTenants.delete(tenantId);
-        });
+    if (this.reverseSyncService && tenantId) {
+      await this.reverseSyncService.ensureTenantSynced(tenantId, 'SYSTEM_PAYMENTS_SYNC');
     }
 
     const where: Prisma.PaymentWhereInput = {

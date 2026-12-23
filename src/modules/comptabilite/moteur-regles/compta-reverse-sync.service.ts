@@ -38,11 +38,38 @@ const AUTO_REF_PREFIXES = ['CAISSE-', 'PAY-ACH-', 'CESS-', 'DOT-'];
 @Injectable()
 export class ComptaReverseSyncService {
   private readonly logger = new Logger(ComptaReverseSyncService.name);
+  private readonly syncedTenants = new Set<string>();
+  private readonly inFlightSyncs = new Map<string, Promise<void>>();
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
   ) {}
+
+  /**
+   * Garantit une resynchronisation rétroactive unique (1 fois par tenant au démarrage,
+   * dédupliquée entre tous les modules appelants : Encaissements, Achats, Immobilisations, Clients).
+   */
+  async ensureTenantSynced(tenantId: string, userId = 'SYSTEM_AUTO_SYNC'): Promise<void> {
+    if (!tenantId || this.syncedTenants.has(tenantId)) return;
+    const existing = this.inFlightSyncs.get(tenantId);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const promise = this.resyncAllValidatedEcritures(tenantId, userId)
+      .then(() => {
+        this.syncedTenants.add(tenantId);
+      })
+      .catch((err) => {
+        this.logger.warn(`[ReverseSync][AutoBackfill] ${err?.message || err}`);
+      })
+      .finally(() => {
+        this.inFlightSyncs.delete(tenantId);
+      });
+    this.inFlightSyncs.set(tenantId, promise);
+    await promise;
+  }
 
   async syncValidatedEcriture(
     tenantId: string,
@@ -119,6 +146,18 @@ export class ComptaReverseSyncService {
     const debitSupplierLines = lignes.filter(
       (l) => this.startsWithAny(l.compte?.numeroCompte, ['401']) && Number(l.montantDebit || 0) > 0,
     );
+    const creditSupplierLines = lignes.filter(
+      (l) => this.startsWithAny(l.compte?.numeroCompte, ['401']) && Number(l.montantCredit || 0) > 0,
+    );
+    const debitPurchaseExpenseLines = lignes.filter(
+      (l) => this.startsWithAny(l.compte?.numeroCompte, ['60', '61', '62', '63']) && Number(l.montantDebit || 0) > 0,
+    );
+    const debitClientLines = lignes.filter(
+      (l) => this.startsWithAny(l.compte?.numeroCompte, ['411']) && Number(l.montantDebit || 0) > 0,
+    );
+    const creditSalesLines = lignes.filter(
+      (l) => this.startsWithAny(l.compte?.numeroCompte, ['70', '71', '75']) && Number(l.montantCredit || 0) > 0,
+    );
     const debitAssetLines = lignes.filter(
       (l) => this.isFixedAssetAcquisitionAccount(l.compte?.numeroCompte) && Number(l.montantDebit || 0) > 0,
     );
@@ -150,6 +189,41 @@ export class ComptaReverseSyncService {
         if (res) syncedModules.push(res);
       } catch (err: any) {
         this.logger.warn(`[ReverseSync][Payments] ${err.message}`);
+      }
+    }
+
+    // A2. Comptabilité -> Clients (auto-création fiche Client sur vente manuelle 411x / 70x)
+    if (debitClientLines.length > 0 && creditSalesLines.length > 0) {
+      try {
+        const res = await this.ensureClientFromAccountLine(tenantId, debitClientLines[0], userId);
+        if (res?.created) {
+          syncedModules.push({
+            module: 'CLIENTS',
+            action: 'CLIENT_CREATED',
+            entityId: res.id,
+          });
+        }
+      } catch (err: any) {
+        this.logger.warn(`[ReverseSync][Clients] ${err.message}`);
+      }
+    }
+
+    // B0. Comptabilité -> Achats / Facture Fournisseur (60x-63x Débit + 401x Crédit)
+    if (debitPurchaseExpenseLines.length > 0 && creditSupplierLines.length > 0) {
+      try {
+        const res = await this.syncSupplierPurchaseInvoice(
+          tenantId,
+          ecriture,
+          syncReference,
+          entryDate,
+          debitPurchaseExpenseLines,
+          creditSupplierLines,
+          lignes,
+          userId,
+        );
+        if (res) syncedModules.push(res);
+      } catch (err: any) {
+        this.logger.warn(`[ReverseSync][AchatsFacture] ${err.message}`);
       }
     }
 
@@ -568,6 +642,30 @@ export class ComptaReverseSyncService {
       if (sup) supplierId = sup.id;
     }
 
+    if (!supplierId) {
+      const firstSupAcc = debitSupplierLines[0]?.compte;
+      const supAccNum = String(firstSupAcc?.numeroCompte || '').trim();
+      const rawSupName = String(firstSupAcc?.libelle || '')
+        .replace(/^(FOURNISSEUR|FOURNISSEURS|FRS|FRN)\s*[-:–]?\s*/i, '')
+        .trim();
+      const autoSupCode = `FRS-${supAccNum.replace(/[^A-Z0-9]/gi, '').toUpperCase() || '401'}`.slice(0, 30);
+
+      const byCode = await (this.prisma as any).supplier
+        ?.findFirst({ where: { tenantId, code: autoSupCode }, select: { id: true } })
+        .catch(() => null);
+      if (byCode) {
+        supplierId = byCode.id;
+      } else if (rawSupName.length >= 2) {
+        const byName = await (this.prisma as any).supplier
+          ?.findFirst({
+            where: { tenantId, name: { contains: rawSupName, mode: 'insensitive' } },
+            select: { id: true },
+          })
+          .catch(() => null);
+        if (byName) supplierId = byName.id;
+      }
+    }
+
     const openPurchases = await (this.prisma as any).purchaseInvoice?.findMany({
       where: {
         tenantId,
@@ -949,6 +1047,189 @@ export class ComptaReverseSyncService {
       action: 'DEPRECIATION_MARKED_POSTED',
       entityId: match.id,
       amount: totalAmount,
+    };
+  }
+
+  private async ensureClientFromAccountLine(
+    tenantId: string,
+    clientLine: any,
+    userId: string,
+  ): Promise<{ id: string; created: boolean } | null> {
+    const acc = clientLine?.compte;
+    const accNumber = String(acc?.numeroCompte || '4111').trim();
+    const rawLabel = String(acc?.libelle || '')
+      .replace(/^(CLIENT|CLIENTS|CLT)\s*[-:–]?\s*/i, '')
+      .trim();
+    const autoCode = `CLI-${accNumber.replace(/[^A-Z0-9]/gi, '').toUpperCase() || '411'}`.slice(0, 30);
+
+    const existing = await this.prisma.client
+      .findFirst({
+        where: {
+          tenantId,
+          deletedAt: null,
+          OR: [
+            { code: autoCode },
+            ...(rawLabel.length >= 2
+              ? [{ companyName: { contains: rawLabel, mode: 'insensitive' as const } }]
+              : []),
+          ],
+        },
+        select: { id: true },
+      })
+      .catch(() => null);
+    if (existing) return { id: existing.id, created: false };
+
+    const created = await this.prisma.client
+      .create({
+        data: {
+          tenantId,
+          code: autoCode,
+          clientType: ClientType.company,
+          companyName: (rawLabel || `Client ${accNumber}`).slice(0, 180),
+          billingAddress: { street: '', city: '', country: 'BJ' },
+          defaultCurrency: 'XOF',
+          notes: `Créé automatiquement depuis le compte comptable ${accNumber}`,
+          createdBy: userId || 'SYSTEM',
+        },
+        select: { id: true },
+      })
+      .catch(() => null);
+    return created ? { id: created.id, created: true } : null;
+  }
+
+  private async syncSupplierPurchaseInvoice(
+    tenantId: string,
+    ecriture: any,
+    syncReference: string,
+    entryDate: Date,
+    debitPurchaseExpenseLines: any[],
+    creditSupplierLines: any[],
+    allLignes: any[],
+    userId: string,
+  ) {
+    // Idempotence : vérifier si déjà synchronisée ou créée par le module Achats
+    const existing = await (this.prisma as any).purchaseInvoice
+      ?.findFirst({
+        where: {
+          tenantId,
+          OR: [{ internalNumber: syncReference }, { accountingEntryId: ecriture.id }],
+        },
+        select: { id: true },
+      })
+      .catch(() => null);
+    if (existing) return null;
+
+    const totalTtc = roundDownCent(
+      creditSupplierLines.reduce((s, l) => s + Number(l.montantCredit || 0), 0),
+    );
+    if (totalTtc <= 0) return null;
+
+    const totalHt = roundDownCent(
+      debitPurchaseExpenseLines.reduce((s, l) => s + Number(l.montantDebit || 0), 0),
+    );
+    const totalTva = roundDownCent(
+      allLignes
+        .filter((l) => this.startsWithAny(l.compte?.numeroCompte, ['445']) && Number(l.montantDebit || 0) > 0)
+        .reduce((s, l) => s + Number(l.montantDebit || 0), 0),
+    );
+
+    // Résoudre ou créer automatiquement le Fournisseur depuis le compte 401x
+    const firstSupAcc = creditSupplierLines[0]?.compte;
+    const supAccNum = String(firstSupAcc?.numeroCompte || '4011').trim();
+    const rawSupName = String(firstSupAcc?.libelle || '')
+      .replace(/^(FOURNISSEUR|FOURNISSEURS|FRS|FRN)\s*[-:–]?\s*/i, '')
+      .trim();
+    const autoSupCode = `FRS-${supAccNum.replace(/[^A-Z0-9]/gi, '').toUpperCase() || '401'}`.slice(0, 30);
+
+    let supplier = await (this.prisma as any).supplier
+      ?.findFirst({
+        where: {
+          tenantId,
+          OR: [
+            { code: autoSupCode },
+            ...(rawSupName.length >= 2
+              ? [{ name: { contains: rawSupName, mode: 'insensitive' } }]
+              : []),
+          ],
+        },
+        select: { id: true, paymentTermDays: true },
+      })
+      .catch(() => null);
+
+    if (!supplier) {
+      supplier = await (this.prisma as any).supplier
+        ?.create({
+          data: {
+            tenantId,
+            code: autoSupCode,
+            name: (rawSupName || `Fournisseur ${supAccNum}`).slice(0, 180),
+            compteComptable: supAccNum.slice(0, 20),
+            category: debitPurchaseExpenseLines[0]?.compte?.numeroCompte?.startsWith('62')
+              ? 'SERVICES'
+              : 'MARCHANDISES',
+            notes: `Créé automatiquement depuis le compte comptable ${supAccNum}`,
+          },
+          select: { id: true, paymentTermDays: true },
+        })
+        .catch(() => null);
+    }
+    if (!supplier) return null;
+
+    const dueDate = new Date(
+      entryDate.getTime() + Number(supplier.paymentTermDays ?? 30) * 24 * 3600 * 1000,
+    );
+    const firstExpAcc = String(debitPurchaseExpenseLines[0]?.compte?.numeroCompte || '601100');
+    const nature = firstExpAcc.startsWith('61') || firstExpAcc.startsWith('62') || firstExpAcc.startsWith('63')
+      ? 'SERVICES'
+      : 'BIENS';
+
+    const created = await (this.prisma as any).purchaseInvoice?.create({
+      data: {
+        tenantId,
+        supplierId: supplier.id,
+        internalNumber: syncReference,
+        supplierInvoiceRef: String(ecriture.refPiece || ecriture.numEcriture || syncReference).slice(0, 80),
+        issueDate: entryDate,
+        dueDate,
+        nature,
+        status: 'VALIDATED',
+        currency: 'XOF',
+        totalHt: totalHt || totalTtc,
+        totalTva,
+        tvaDeductible: totalTva > 0,
+        aibRate: 0,
+        aibAmount: 0,
+        totalTtc,
+        netAPayer: totalTtc,
+        amountPaid: 0,
+        accountingEntryId: ecriture.id,
+        notes: `Synchronisé automatiquement depuis la comptabilité (${ecriture.numEcriture || syncReference})`,
+        createdBy: userId || 'SYSTEM',
+        lines: {
+          create: debitPurchaseExpenseLines.map((l) => {
+            const ht = roundDownCent(Number(l.montantDebit || 0));
+            return {
+              description: String(l.libelleLigne || ecriture.libelle || 'Achat comptable').slice(0, 240),
+              quantity: 1,
+              unitPriceHt: ht,
+              tvaRate: totalTva > 0 && totalHt > 0 ? Math.round((totalTva / totalHt) * 100) : 0,
+              accountNumber: String(l.compte?.numeroCompte || '601100').slice(0, 20),
+              totalHt: ht,
+              totalTva: 0,
+              totalTtc: ht,
+            };
+          }),
+        },
+      },
+      select: { id: true },
+    });
+
+    if (!created) return null;
+    return {
+      module: 'ACHATS',
+      action: 'PURCHASE_INVOICE_CREATED',
+      entityId: created.id,
+      amount: totalTtc,
     };
   }
 

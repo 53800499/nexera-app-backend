@@ -3,8 +3,10 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
+import { ComptaReverseSyncService } from '../comptabilite/moteur-regles/compta-reverse-sync.service';
 import {
   CreateFixedAssetDto,
   DisposeFixedAssetDto,
@@ -29,7 +31,10 @@ const DEFAULT_ACCOUNTS: Record<
 export class ImmobilisationsService {
   private readonly logger = new Logger(ImmobilisationsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly reverseSyncService?: ComptaReverseSyncService,
+  ) {}
 
   private async generateCode(tenantId: string): Promise<string> {
     const count = await (this.prisma as any).fixedAsset.count({ where: { tenantId } });
@@ -121,6 +126,9 @@ export class ImmobilisationsService {
     tenantId: string,
     params?: { search?: string; category?: string; status?: string },
   ) {
+    if (this.reverseSyncService && tenantId) {
+      await this.reverseSyncService.ensureTenantSynced(tenantId, 'SYSTEM_IMMO_SYNC');
+    }
     const where: any = { tenantId };
     if (params?.category && params.category !== 'ALL') where.category = params.category;
     if (params?.status && params.status !== 'ALL') where.status = params.status;

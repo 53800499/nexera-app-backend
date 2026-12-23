@@ -3,8 +3,10 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
+import { ComptaReverseSyncService } from '../comptabilite/moteur-regles/compta-reverse-sync.service';
 import {
   CreatePurchaseInvoiceDto,
   CreatePurchasePaymentDto,
@@ -16,7 +18,10 @@ import {
 export class AchatsService {
   private readonly logger = new Logger(AchatsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly reverseSyncService?: ComptaReverseSyncService,
+  ) {}
 
   // =========================================================================
   // 1. FOURNISSEURS (COMPTE 401)
@@ -40,6 +45,9 @@ export class AchatsService {
     tenantId: string,
     params?: { search?: string; activeOnly?: boolean },
   ) {
+    if (this.reverseSyncService && tenantId) {
+      await this.reverseSyncService.ensureTenantSynced(tenantId, 'SYSTEM_ACHATS_SYNC');
+    }
     const where: any = { tenantId };
     if (params?.activeOnly) where.isActive = true;
     if (params?.search?.trim()) {
@@ -200,6 +208,9 @@ export class AchatsService {
     tenantId: string,
     params?: { supplierId?: string; status?: string; search?: string },
   ) {
+    if (this.reverseSyncService && tenantId) {
+      await this.reverseSyncService.ensureTenantSynced(tenantId, 'SYSTEM_ACHATS_SYNC');
+    }
     const where: any = { tenantId };
     if (params?.supplierId) where.supplierId = params.supplierId;
     if (params?.status && params.status !== 'ALL') where.status = params.status;

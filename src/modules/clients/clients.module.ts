@@ -1,13 +1,14 @@
 import { Module } from '@nestjs/common';
 import { DatabaseModule } from '../../infrastructure/database/database.module';
 import { SettingsModule } from '../settings/settings.module';
+import { ComptabiliteModule } from '../comptabilite/comptabilite.module';
 import { ClientsController } from './clients.controller';
 import { ClientsService } from './clients.service';
 import { ClientEventBus } from './events/client-event-bus';
 import { ClientDomainEventHandler } from './handlers/client-domain-event.handler';
 
 @Module({
-  imports: [DatabaseModule, SettingsModule],
+  imports: [DatabaseModule, SettingsModule, ComptabiliteModule],
   controllers: [ClientsController],
   providers: [
     ClientsService,

@@ -3,6 +3,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
@@ -22,6 +23,7 @@ import { DEFAULT_PAGE_SIZE } from '../../shared/utils/pagination.util';
 import { SettingsService } from '../settings/settings.service';
 import { DocumentNumberingService } from '../settings/services/document-numbering.service';
 import { NumberingDocumentType } from '../settings/enums/numbering-document-type.enum';
+import { ComptaReverseSyncService } from '../comptabilite/moteur-regles/compta-reverse-sync.service';
 
 @Injectable()
 export class ClientsService {
@@ -30,6 +32,7 @@ export class ClientsService {
     private readonly clientEventBus: ClientEventBus,
     private readonly numberingService: DocumentNumberingService,
     private readonly settingsService: SettingsService,
+    @Optional() private readonly reverseSyncService?: ComptaReverseSyncService,
   ) {}
 
   private clientInclude = {
@@ -199,6 +202,9 @@ export class ClientsService {
   }
 
   async findAll(tenantId: string, page = 1, limit = DEFAULT_PAGE_SIZE, q?: string) {
+    if (this.reverseSyncService && tenantId) {
+      await this.reverseSyncService.ensureTenantSynced(tenantId, 'SYSTEM_CLIENTS_SYNC');
+    }
     const where: Prisma.ClientWhereInput = { tenantId, deletedAt: null };
 
     if (q) {
