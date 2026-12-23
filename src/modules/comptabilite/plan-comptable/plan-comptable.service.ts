@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { ClientType } from '@prisma/client';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { AuditService } from '../etats-financiers/audit.service';
 import {
@@ -498,6 +499,227 @@ export class PlanComptableService {
       actif: created.statut === 'ACTIF',
       compteCollectifNumero: created.compteCollectif?.numeroCompte,
       compteCollectifIntitule: created.compteCollectif?.libelle,
+    };
+  }
+
+  /**
+   * Création rapide atomique depuis le formulaire d'écriture comptable :
+   * Crée (ou réutilise) la fiche Client (411) ou Fournisseur (401) + son ComptaCompteAuxiliaire lié.
+   */
+  async createQuickTiersAuxiliaire(
+    tenantId: string,
+    body: {
+      compteCollectifId: string;
+      tiersType?: 'CLIENT' | 'FOURNISSEUR';
+      nom?: string;
+      clientType?: 'company' | 'individual';
+      ifu?: string;
+      email?: string;
+      telephone?: string;
+      numeroAuxiliaire?: string;
+    },
+    userId: string,
+  ) {
+    const nom = String(body?.nom || '').trim();
+    if (!nom || nom.length < 2) {
+      throw new BadRequestException('Le nom ou la raison sociale du tiers est obligatoire (minimum 2 caractères).');
+    }
+
+    const compteCollectif = await (this.prisma as any).comptaCompte.findFirst({
+      where: {
+        tenantId,
+        OR: [{ id: body.compteCollectifId }, { numeroCompte: body.compteCollectifId }],
+      },
+    });
+    if (!compteCollectif) {
+      throw new NotFoundException('Compte collectif introuvable dans votre plan comptable.');
+    }
+
+    const numCollectif = String(compteCollectif.numeroCompte || '').trim();
+    const tiersType: 'CLIENT' | 'FOURNISSEUR' =
+      body.tiersType === 'FOURNISSEUR' || numCollectif.startsWith('401')
+        ? 'FOURNISSEUR'
+        : 'CLIENT';
+
+    if (tiersType === 'CLIENT' && !numCollectif.startsWith('411')) {
+      throw new BadRequestException('La création rapide de client est réservée aux comptes 411*.');
+    }
+    if (tiersType === 'FOURNISSEUR' && !numCollectif.startsWith('401')) {
+      throw new BadRequestException('La création rapide de fournisseur est réservée aux comptes 401*.');
+    }
+
+    // Construire un code auxiliaire alphanumérique unique (max 13 caractères AUDCIF)
+    const slug = nom
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^A-Za-z0-9]/g, '')
+      .toUpperCase()
+      .slice(0, 6) || 'TIERS';
+
+    const prefixBase = (tiersType === 'CLIENT' ? '411' : '401') + slug;
+    let numeroAuxiliaire = (body.numeroAuxiliaire || prefixBase)
+      .replace(/[^A-Za-z0-9]/g, '')
+      .toUpperCase()
+      .slice(0, 13);
+
+    if (numeroAuxiliaire.length < 4) {
+      numeroAuxiliaire = `${tiersType === 'CLIENT' ? '4111' : '4011'}${slug}`.slice(0, 13);
+    }
+
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const candidate =
+        attempt === 0
+          ? numeroAuxiliaire
+          : `${numeroAuxiliaire.slice(0, 11)}${String(attempt).padStart(2, '0')}`;
+      const taken = await (this.prisma as any).comptaCompteAuxiliaire.findUnique({
+        where: { tenantId_numeroAuxiliaire: { tenantId, numeroAuxiliaire: candidate } },
+        select: { id: true },
+      });
+      if (!taken) {
+        numeroAuxiliaire = candidate;
+        break;
+      }
+    }
+
+    const ifu = body.ifu?.trim() || null;
+    const email = body.email?.trim() || null;
+    const telephone = body.telephone?.trim() || null;
+
+    const result = await this.prisma.$transaction(async (tx: any) => {
+      let tiers: any = null;
+
+      if (tiersType === 'CLIENT') {
+        tiers = await tx.client.findFirst({
+          where: {
+            tenantId,
+            deletedAt: null,
+            companyName: { equals: nom, mode: 'insensitive' },
+          },
+        });
+        if (!tiers) {
+          let clientCode = `CLI-${slug}`;
+          for (let i = 0; i < 20; i++) {
+            const candidate = i === 0 ? clientCode : `${clientCode}-${i}`;
+            const exists = await tx.client.findFirst({
+              where: { tenantId, code: candidate },
+              select: { id: true },
+            });
+            if (!exists) {
+              clientCode = candidate;
+              break;
+            }
+          }
+          const notesParts = [
+            email ? `Email : ${email}` : null,
+            telephone ? `Tél : ${telephone}` : null,
+            `Créé depuis la saisie comptable (${numeroAuxiliaire})`,
+          ].filter(Boolean);
+
+          tiers = await tx.client.create({
+            data: {
+              tenantId,
+              code: clientCode.slice(0, 30),
+              clientType:
+                body.clientType === 'individual' ? ClientType.individual : ClientType.company,
+              companyName: nom.slice(0, 180),
+              taxId: ifu,
+              billingAddress: { street: '', city: '', country: 'BJ' },
+              defaultCurrency: 'XOF',
+              notes: notesParts.join(' · '),
+              createdBy: userId || 'SYSTEM',
+            },
+          });
+        }
+      } else {
+        tiers = await tx.supplier.findFirst({
+          where: {
+            tenantId,
+            name: { equals: nom, mode: 'insensitive' },
+          },
+        });
+        if (!tiers) {
+          let supCode = `FRS-${slug}`;
+          for (let i = 0; i < 20; i++) {
+            const candidate = i === 0 ? supCode : `${supCode}-${i}`;
+            const exists = await tx.supplier.findFirst({
+              where: { tenantId, code: candidate },
+              select: { id: true },
+            });
+            if (!exists) {
+              supCode = candidate;
+              break;
+            }
+          }
+          tiers = await tx.supplier.create({
+            data: {
+              tenantId,
+              code: supCode.slice(0, 30),
+              name: nom.slice(0, 180),
+              ifu,
+              email,
+              phone: telephone,
+              compteComptable: numCollectif.slice(0, 20),
+              notes: `Créé depuis la saisie comptable (${numeroAuxiliaire})`,
+            },
+          });
+        }
+      }
+
+      // Réutiliser un auxiliaire déjà lié à ce tiers sur ce compte collectif si existant
+      let auxiliaire = await tx.comptaCompteAuxiliaire.findFirst({
+        where: {
+          tenantId,
+          compteCollectifId: compteCollectif.id,
+          tiersReferenceExterne: tiers.id,
+          statut: 'ACTIF',
+        },
+        include: { compteCollectif: true },
+      });
+
+      if (!auxiliaire) {
+        auxiliaire = await tx.comptaCompteAuxiliaire.create({
+          data: {
+            tenantId,
+            compteCollectifId: compteCollectif.id,
+            numeroAuxiliaire,
+            libelle: nom.slice(0, 255),
+            tiersType,
+            tiersReferenceExterne: tiers.id,
+            statut: 'ACTIF',
+            creePar: userId || 'SYSTEM',
+          },
+          include: { compteCollectif: true },
+        });
+      }
+
+      return { auxiliaire, tiers };
+    });
+
+    await this.auditService
+      .tracer(tenantId, 'PLAN_COMPTABLE', 'CREATION_TIERS_AUXILIAIRE', userId || 'SYSTEM', {
+        entiteType: 'ComptaCompteAuxiliaire',
+        entiteId: result.auxiliaire.id,
+        detailsJson: {
+          tiersType,
+          nom,
+          numeroAuxiliaire: result.auxiliaire.numeroAuxiliaire,
+          tiersId: result.tiers.id,
+        },
+      })
+      .catch(() => {});
+
+    return {
+      tiersType,
+      tiers: result.tiers,
+      auxiliaire: {
+        ...result.auxiliaire,
+        codeAuxiliaire: result.auxiliaire.numeroAuxiliaire,
+        intitule: result.auxiliaire.libelle,
+        typeTiers: result.auxiliaire.tiersType,
+        actif: result.auxiliaire.statut === 'ACTIF',
+        compteCollectifNumero: result.auxiliaire.compteCollectif?.numeroCompte,
+        compteCollectifIntitule: result.auxiliaire.compteCollectif?.libelle,
+      },
     };
   }
 

@@ -105,6 +105,18 @@ export class PlanComptableController {
     return this.service.createAuxiliaire(tenantId, dto, userId);
   }
 
+  @Post('auxiliaires/quick-tiers')
+  @Permissions('compta.write')
+  @ApiOperation({
+    summary:
+      'Création rapide atomique d’un Client (411) ou Fournisseur (401) + son compte auxiliaire lié depuis la saisie d’écriture',
+  })
+  async createQuickTiersAuxiliaire(@Request() req: any, @Body() body: any) {
+    const tenantId = req.user?.tenantId || req.tenantId;
+    const userId = req.user?.id || req.user?.userId || req.user?.sub;
+    return this.service.createQuickTiersAuxiliaire(tenantId, body, userId);
+  }
+
   // ---------------- COMPTES DU TENANT ----------------
 
   @Get('comptes')
